@@ -3,10 +3,9 @@
 // session so it needs no live Claude Code:
 //   - get_reply returns on the first new step, and quietly when there is none,
 //     and nothing tells the client to chain calls or hold its turn open;
-//   - ask and send_message refuse a new send, whatever its wording, while the
-//     relay's previous send is unfinished, and log the refusal;
-//   - interrupt=true and a send after the session finished still go through,
-//     including after a send that was queued when it went out.
+//   - ask and send_message deliver every message at once as a new request,
+//     however recent or similar the previous one: no refusal and no dedup;
+//   - the voice-client guidance says to check with get_reply, not to resend.
 //
 //   npm run build && node scripts/check-relay.mjs
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -51,10 +50,16 @@ const say = (text, tools = []) =>
   })
 
 // The fake inbox: record every user frame and land it in the transcript the
-// way the CLI does, so the relay can anchor on it. With `holdNext` set, the
-// next frame stays out of the transcript, as if queued behind earlier work.
+// way the CLI does, so the relay can anchor on it. While `hold` is set, frames
+// stay out of the transcript in `held`, as if queued behind earlier work, until
+// `pickUp` lands the oldest one.
 const delivered = []
-let holdNext = false
+let hold = false
+const held = []
+const pickUp = () => {
+  const frame = held.shift()
+  append({ type: 'user', origin: { kind: 'peer' }, message: { role: 'user', content: frame.message.content } })
+}
 const inbox = net.createServer(socket => {
   let buffer = ''
   socket.setEncoding('utf8')
@@ -64,8 +69,8 @@ const inbox = net.createServer(socket => {
       const frame = JSON.parse(line)
       if (frame.type !== 'user') continue
       delivered.push(frame)
-      if (holdNext) {
-        holdNext = false
+      if (hold) {
+        held.push(frame)
         continue
       }
       append({ type: 'user', origin: { kind: 'peer' }, message: { role: 'user', content: frame.message.content } })
@@ -99,11 +104,15 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 try {
   // Nothing the client reads may tell it to chain calls or keep its turn open.
-  const banned = [/\bchain/i, /YOUR TURN IS NOT OVER/i, /straight away/i, /unbroken/i, /in a loop/i, /call it repeatedly/i, /Repeat that call/i, /keep polling/i]
+  const banned = [/refus/i, /\bchain/i, /YOUR TURN IS NOT OVER/i, /straight away/i, /unbroken/i, /in a loop/i, /call it repeatedly/i, /Repeat that call/i, /keep polling/i]
   const { tools } = await client.listTools()
   const surfaces = [client.getInstructions() ?? '', ...tools.map(t => JSON.stringify(t))].join('\n')
   const hits = banned.filter(re => re.test(surfaces)).map(String)
-  check(hits.length === 0, 'instructions and tool descriptions carry no chaining wording', hits.join(', '))
+  check(hits.length === 0, 'instructions and tool descriptions carry no chaining or refusal wording', hits.join(', '))
+  check(
+    /only call get_reply with the cursor/i.test(surfaces) && /never resend or reword/i.test(surfaces),
+    'the guidance says to check with get_reply and never resend or reword a question',
+  )
 
   const quiet = { confirm: false, plain_questions: false }
   const first = await call('send_message', { message: 'What businesses has the acquisition strategy found so far?', ...quiet })
@@ -111,24 +120,32 @@ try {
   check(delivered.length === 1 && /state=sent/.test(first.text), 'first send_message is delivered', first.text)
 
   const again = await call('ask', { message: 'Which businesses did the acquisition search turn up?', ...quiet })
-  check(delivered.length === 1, 'a reworded ask while the first is unfinished sends nothing', again.text)
-  check(/^SPEAK: /m.test(again.text) && again.text.includes(`since="${cursor}"`), 'the refusal gives a SPEAK line and the get_reply cursor', again.text)
+  check(delivered.length === 2 && !/REFUSED|ALREADY DELIVERED/.test(again.text), 'a reworded ask while the first is unfinished is delivered', again.text)
 
   const other = await call('send_message', { message: 'Also list their revenue.', ...quiet })
-  check(delivered.length === 1 && other.text.includes(`since="${cursor}"`), 'a different send_message while unfinished is refused too', other.text)
+  check(delivered.length === 3 && /state=(sent|queued)/.test(other.text), 'a different send_message while unfinished is delivered', other.text)
+
+  // An exact repeat, held in the queue: it must not be taken for the earlier copy.
+  hold = true
+  const repeat = await call('send_message', { message: 'Also list their revenue.', ...quiet })
+  check(delivered.length === 4 && /state=(sent|queued)/.test(repeat.text), 'an exact repeat is delivered too: no dedup', repeat.text)
+  check(/state=queued/.test(repeat.text), 'the queued repeat is not anchored on the earlier copy', repeat.text)
+  hold = false
+  pickUp()
+  check(
+    /only check with get_reply/i.test(repeat.text) && /do not resend or reword/i.test(repeat.text),
+    'the send result says to check with get_reply, not to resend',
+    repeat.text,
+  )
 
   await sleep(300)
   const log = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
-  const refusals = log.filter(e => e.tool === 'ask.refused' || e.tool === 'send_message.refused')
-  check(
-    refusals.length === 2 && refusals.every(e => typeof e.durationMs === 'number' && e.session && e.message === undefined),
-    'refusals are logged with session and duration, without the message text',
-    JSON.stringify(refusals),
-  )
+  const blocked = log.filter(e => /\.(refused|duplicate)$/.test(e.tool))
+  check(blocked.length === 0, 'nothing is logged as refused or duplicate', JSON.stringify(blocked))
 
   // A step lands a second into the call: it must come back then, not at the ceiling.
   setTimeout(() => say('Searching the broker listings.', ['WebSearch']), 1000)
-  const step = await call('get_reply', { since: cursor, wait_seconds: 15 })
+  const step = await call('get_reply', { since: cursorOf(repeat.text), wait_seconds: 15 })
   check(step.ms < 5000 && /state=working/.test(step.text), `get_reply returns on the first new step (${step.ms}ms)`, step.text)
   check(/^SPEAK: .*WebSearch/m.test(step.text) && /ONE MORE CHECK/.test(step.text), 'a step result has a SPEAK line and the one-check directive', step.text)
 
@@ -136,7 +153,7 @@ try {
   check(!/^SPEAK:/m.test(none.text) && /Nothing new/.test(none.text) && /ONE MORE CHECK/.test(none.text), 'with nothing new it returns quietly, with no SPEAK line', none.text)
 
   const stop = await call('send_message', { message: 'Stop that.', interrupt: true, ...quiet })
-  check(delivered.length === 2 && delivered[1].priority === 'now', 'interrupt=true still goes through', stop.text)
+  check(delivered.length === 5 && delivered[4].priority === 'now', 'interrupt=true still goes through', stop.text)
 
   say('Found three businesses. All done.')
   setStatus('idle')
@@ -144,30 +161,69 @@ try {
   check(/state=finished/.test(done.text), 'get_reply reports the finish', done.text)
 
   const next = await call('send_message', { message: 'Now draft an email to the first one.', ...quiet })
-  check(delivered.length === 3 && /state=sent/.test(next.text), 'a new instruction after the finish goes through', next.text)
+  check(delivered.length === 6 && /state=sent/.test(next.text), 'a new instruction after the finish goes through', next.text)
 
   const soon = await call('ask', { message: 'And the second one?', ...quiet })
-  check(delivered.length === 3 && /^SPEAK: /m.test(soon.text), 'a send right after another, while the session still reads idle, is refused', soon.text)
+  check(delivered.length === 7 && !/REFUSED/.test(soon.text), 'a send right after another goes straight through', soon.text)
 
-  say('Drafted it.')
-  const drafted = await call('get_reply', { since: cursorOf(next.text), wait_seconds: 15 })
-  check(/state=finished/.test(drafted.text), 'get_reply reports that one finished too', drafted.text)
-
-  // A prompt queued behind earlier work, which then runs and finishes without
-  // another check: the next request must not be refused.
   setStatus('busy')
-  holdNext = true
+  hold = true
   const queued = await call('send_message', { message: 'Then file the notes.', ...quiet })
-  check(delivered.length === 4 && /state=queued/.test(queued.text), 'a send to a busy session is queued', queued.text)
-  setStatus('idle')
-  await sleep(12_500)
-  const after = await call('send_message', { message: 'Now book a call with them.', ...quiet })
-  check(delivered.length === 5 && /state=sent/.test(after.text), 'once the queued prompt is done and the session idle, a new send goes through', after.text)
+  check(delivered.length === 8 && /state=queued/.test(queued.text), 'a send to a busy session is queued', queued.text)
+  const queued2 = await call('send_message', { message: 'And update the tracker.', ...quiet })
+  check(delivered.length === 9 && /state=queued/.test(queued2.text), 'a second send queues behind it', queued2.text)
+
+  // The first queued prompt is picked up and starts work; the second still waits.
+  pickUp()
+  await sleep(20) // a turn in the same millisecond as the pickup would read as part of it
+  say('Filing the notes now.', ['Write'])
+  const firstQueued = await call('get_reply', { since: cursorOf(queued.text), wait_seconds: 5 })
+  check(/state=working/.test(firstQueued.text) && /Write/.test(firstQueued.text), 'get_reply on the first cursor reports the first prompt, not "queued"', firstQueued.text)
+  const second = await call('get_reply', { since: cursorOf(queued2.text), wait_seconds: 5 })
+  check(/state=queued/.test(second.text), 'get_reply on the second cursor still reports it queued', second.text)
+
+  // Two queued copies of the same text: each is matched to its own delivery.
+  const same1 = await call('send_message', { message: 'Run the report.', ...quiet })
+  const same2 = await call('send_message', { message: 'Run the report.', ...quiet })
+  check(/state=queued/.test(same1.text) && /state=queued/.test(same2.text), 'two identical sends both queue', `${same1.text}\n${same2.text}`)
+  pickUp() // the second send above
+  pickUp() // the first copy
+  await sleep(20) // a turn in the same millisecond as the pickup would read as part of it
+  say('Running the report.', ['Bash'])
+  const copy1 = await call('get_reply', { since: cursorOf(same1.text), wait_seconds: 5 })
+  check(/state=working/.test(copy1.text) && /Bash/.test(copy1.text), 'the first copy reports its own work', copy1.text)
+  const copy2 = await call('get_reply', { since: cursorOf(same2.text), wait_seconds: 5 })
+  check(/state=queued/.test(copy2.text), 'the second copy is not taken for the first copy\'s delivery', copy2.text)
+
+  // Two asks queued behind busy work each get their own cursor and stay apart.
+  const askA = await call('ask', { message: 'How is part A going?', timeout_seconds: 5, ...quiet })
+  const askB = await call('ask', { message: 'How is part B going?', timeout_seconds: 5, ...quiet })
+  check(
+    /state=queued/.test(askA.text) && /state=queued/.test(askB.text) && cursorOf(askA.text) !== cursorOf(askB.text),
+    'two queued asks report queued, each with its own cursor',
+    `${askA.text}\n${askB.text}`,
+  )
+  pickUp() // the second copy
+  pickUp() // ask A
+  await sleep(20) // a turn in the same millisecond as the pickup would read as part of it
+  say('Part A is done.', ['Read'])
+  const partA = await call('get_reply', { since: cursorOf(askA.text), wait_seconds: 5 })
+  check(/state=working/.test(partA.text) && /Read/.test(partA.text), 'get_reply on the first ask reports its work', partA.text)
+  const partB = await call('get_reply', { since: cursorOf(askB.text), wait_seconds: 5 })
+  check(/state=queued/.test(partB.text), 'get_reply on the second ask still reports it queued', partB.text)
+
+  // Sends in the same moment still get distinct cursors.
+  const [c1, c2] = await Promise.all([
+    call('send_message', { message: 'Check item one.', ...quiet }),
+    call('send_message', { message: 'Check item two.', ...quiet }),
+  ])
+  check(cursorOf(c1.text) !== cursorOf(c2.text), 'simultaneous sends get distinct cursors', `${c1.text}\n${c2.text}`)
+  hold = false
 } finally {
   await client.close()
   inbox.close()
   rmSync(dir, { recursive: true, force: true })
 }
 
-console.log(failed === 0 ? 'ok - relay pacing and resend guard' : `${failed} failing`)
+console.log(failed === 0 ? 'ok - relay pacing, every send delivered' : `${failed} failing`)
 process.exit(failed === 0 ? 0 : 1)
