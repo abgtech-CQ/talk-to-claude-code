@@ -906,7 +906,7 @@ export function createServer(): McpServer {
   ): Promise<ReturnType<typeof text>> {
     const label = target.label
 
-    // Cursors come back through the client and come back mangled — one
+    // Cursors come back through the client and come back mangled: one
     // arrived as "20: minute:39.795Z". An unparseable cursor would be
     // compared as a plain string against timestamps, silently selecting the
     // wrong turns, so it is discarded rather than trusted.
@@ -941,7 +941,7 @@ export function createServer(): McpServer {
                 'STOP POLLING until the user says they have answered. Read the question below out loud. ' +
                 'If they would rather drop the question than answer it, send their instruction with ' +
                 'interrupt=true: that dismisses the prompt and lets the session move on. It does not ' +
-                'answer it — the session treats a dismissed prompt as declined.' +
+                'answer it: the session treats a dismissed prompt as declined.' +
                 (questions.length > 0 ? `\n\n${formatQuestions(questions)}` : ''),
             )
           }
@@ -965,7 +965,7 @@ export function createServer(): McpServer {
 
     const damaged =
       since !== undefined && !usable
-        ? `\n(The cursor "${brief(since, 40)}" was unreadable and has been ignored — reading from now on. ` +
+        ? `\n(The cursor "${brief(since, 40)}" was unreadable and has been ignored, so reading from now on. ` +
           'Use the cursor exactly as returned.)'
         : ''
     const progress = await collectSince(
