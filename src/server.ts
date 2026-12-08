@@ -96,7 +96,7 @@ const pendingDelivery = new Map<string, { text: string; sentAt: string }>()
  * Voice clients re-send: after a state=working return they call ask again, often
  * reworded (twelve copies of one question in two minutes on 7 Dec), and every
  * copy queues another turn. So any new send is refused while this one is
- * unfinished, whatever its wording.
+ * unfinished and younger than RESEND_WINDOW_MS, whatever its wording.
  */
 interface SentPrompt {
   sentAt: string
@@ -119,8 +119,9 @@ interface SendClaim {
  * cannot both get through. A prior send counts as finished once a check saw the
  * session finish after it (see sendFinished), or when the session reads idle
  * and the send is past its start-up moment, during which a session that has
- * just taken a prompt can still read idle. `force` (an explicit interrupt)
- * skips the check but still takes the claim.
+ * just taken a prompt can still read idle. A prior send older than
+ * RESEND_WINDOW_MS never blocks. `force` (an explicit interrupt) skips the
+ * check but still takes the claim.
  */
 async function claimSend(
   session: LiveSession,
@@ -128,7 +129,8 @@ async function claimSend(
 ): Promise<{ claim: SendClaim; blockedBy?: undefined } | { claim?: undefined; blockedBy: SentPrompt }> {
   const id = session.sessionId
   const prior = lastSend.get(id)
-  if (!force && prior?.inFlight) return { blockedBy: prior }
+  const blocking = prior && Date.now() - Date.parse(prior.sentAt) < RESEND_WINDOW_MS ? prior : undefined
+  if (!force && blocking?.inFlight) return { blockedBy: blocking }
 
   const entry: SentPrompt = { sentAt: new Date().toISOString(), cursor: '', inFlight: true }
   lastSend.set(id, entry)
@@ -137,18 +139,18 @@ async function claimSend(
     if (prior) lastSend.set(id, prior)
     else lastSend.delete(id)
   }
-  if (!force && prior) {
+  if (!force && blocking) {
     let unfinished: boolean
     try {
       unfinished =
-        Date.now() - Date.parse(prior.sentAt) < STARTUP_GRACE_MS || (await refresh(session)).status !== 'idle'
+        Date.now() - Date.parse(blocking.sentAt) < STARTUP_GRACE_MS || (await refresh(session)).status !== 'idle'
     } catch (err) {
       release()
       throw err
     }
     if (unfinished) {
       release()
-      return { blockedBy: prior }
+      return { blockedBy: blocking }
     }
   }
   return { claim: { entry, release } }
@@ -180,6 +182,13 @@ function refusal(tool: string, label: string, prior: SentPrompt, startedAt: numb
 
 /** How long after a prompt a still-silent session counts as starting up, not finished. */
 const STARTUP_GRACE_MS = 12_000
+
+/**
+ * How long an unfinished send blocks the next one. A session that stays busy
+ * (task notifications, queued work) may never be seen to finish, and without
+ * a limit the user would be locked out of it.
+ */
+const RESEND_WINDOW_MS = 10 * 60_000
 
 /**
  * MCP clients cancel a request after 60s by default — the SDK's

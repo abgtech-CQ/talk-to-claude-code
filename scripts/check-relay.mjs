@@ -4,7 +4,8 @@
 //   - get_reply returns on the first new step, and quietly when there is none,
 //     and nothing tells the client to chain calls or hold its turn open;
 //   - ask and send_message refuse a new send, whatever its wording, while the
-//     relay's previous send is unfinished, and log the refusal;
+//     relay's previous send is unfinished and under ten minutes old, and log
+//     the refusal; an older send no longer blocks;
 //   - interrupt=true and a send after the session finished still go through,
 //     including after a send that was queued when it went out.
 //
@@ -163,6 +164,23 @@ try {
   await sleep(12_500)
   const after = await call('send_message', { message: 'Now book a call with them.', ...quiet })
   check(delivered.length === 5 && /state=sent/.test(after.text), 'once the queued prompt is done and the session idle, a new send goes through', after.text)
+
+  // A session that stays busy may never be seen to finish: a send older than
+  // the window must stop blocking, while a fresh one still blocks.
+  setStatus('busy')
+  const fresh = await call('ask', { message: 'Is the call booked?', ...quiet })
+  check(delivered.length === 5 && /^SPEAK: .*still working on your last request/m.test(fresh.text), 'a fresh unfinished send still blocks a new one', fresh.text)
+  const realNow = Date.now
+  let late
+  try {
+    Date.now = () => realNow() + 11 * 60_000
+    late = await call('send_message', { message: 'What else is on the list today?', ...quiet })
+  } finally {
+    Date.now = realNow
+  }
+  check(delivered.length === 6 && !/REFUSED/.test(late.text), 'a send older than the window no longer blocks, though the session is still busy', late.text)
+  const afterLate = await call('ask', { message: 'And after that?', ...quiet })
+  check(delivered.length === 6 && /REFUSED/.test(afterLate.text), 'the send that got through blocks the next one in turn', afterLate.text)
 } finally {
   await client.close()
   inbox.close()

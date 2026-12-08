@@ -53,7 +53,7 @@ is treated as nested, session persistence is disabled, and it never registers a 
 | `e2e-poll.mjs` | `send_message`, then the `get_reply` checks a remote client actually performs. |
 | `e2e-http.mjs` | Streamable HTTP, including the auth rejection paths. |
 | `test-asks.mjs` | Unit test: detecting a session that stopped to ask a question. |
-| `check-relay.mjs` | Against a fake session: `get_reply` returns on the first new step, no chaining wording, and `ask`/`send_message` refuse a new send while one is unfinished. Run with `npm test`. |
+| `check-relay.mjs` | Against a fake session: `get_reply` returns on the first new step, no chaining wording, and `ask`/`send_message` refuse a new send while one is unfinished and under 10 minutes old, but not after. Run with `npm test`. |
 | `serve-tailscale.sh` | Server behind Tailscale Funnel: a stable hostname, so a connector survives restarts. |
 | `serve-public.sh` | Same, through a Cloudflare quick tunnel — no account needed, but a throwaway URL. |
 | `tunnel-openai.sh` | Sets up OpenAI's Secure MCP Tunnel against a stdio server. |

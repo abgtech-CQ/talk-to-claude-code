@@ -243,12 +243,14 @@ background is fine: the user can talk meanwhile, and the returning call gives
 the client its next turn. Nothing tells the client to hold its turn open or to
 ask the user whether to keep waiting.
 
-While a request the relay sent is unfinished, `ask` and `send_message` refuse a
-new send, however it is worded, and point at `get_reply` instead. Voice clients
-re-send reworded copies of a question after a `state=working` return, and every
-copy would queue another turn. Refusals are logged as `ask.refused` or
-`send_message.refused`. Once the session finishes, the next send goes through;
-`send_message` with `interrupt: true` always does.
+While a request the relay sent is unfinished and less than 10 minutes old,
+`ask` and `send_message` refuse a new send, however it is worded, and point at
+`get_reply` instead. Voice clients re-send reworded copies of a question after a
+`state=working` return, and every copy would queue another turn. Refusals are
+logged as `ask.refused` or `send_message.refused`. Once the session finishes, or
+the previous send is 10 minutes old, the next send goes through, so a session
+that stays busy never locks you out; `send_message` with `interrupt: true`
+always does.
 
 A third state matters more than it looks: `state=needs_answer`. A session that
 ends its turn by asking the user something goes idle exactly like one that
