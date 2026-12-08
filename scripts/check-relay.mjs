@@ -50,10 +50,16 @@ const say = (text, tools = []) =>
   })
 
 // The fake inbox: record every user frame and land it in the transcript the
-// way the CLI does, so the relay can anchor on it. With `holdNext` set, the
-// next frame stays out of the transcript, as if queued behind earlier work.
+// way the CLI does, so the relay can anchor on it. While `hold` is set, frames
+// stay out of the transcript in `held`, as if queued behind earlier work, until
+// `pickUp` lands the oldest one.
 const delivered = []
-let holdNext = false
+let hold = false
+const held = []
+const pickUp = () => {
+  const frame = held.shift()
+  append({ type: 'user', origin: { kind: 'peer' }, message: { role: 'user', content: frame.message.content } })
+}
 const inbox = net.createServer(socket => {
   let buffer = ''
   socket.setEncoding('utf8')
@@ -63,8 +69,8 @@ const inbox = net.createServer(socket => {
       const frame = JSON.parse(line)
       if (frame.type !== 'user') continue
       delivered.push(frame)
-      if (holdNext) {
-        holdNext = false
+      if (hold) {
+        held.push(frame)
         continue
       }
       append({ type: 'user', origin: { kind: 'peer' }, message: { role: 'user', content: frame.message.content } })
@@ -119,8 +125,13 @@ try {
   const other = await call('send_message', { message: 'Also list their revenue.', ...quiet })
   check(delivered.length === 3 && /state=(sent|queued)/.test(other.text), 'a different send_message while unfinished is delivered', other.text)
 
+  // An exact repeat, held in the queue: it must not be taken for the earlier copy.
+  hold = true
   const repeat = await call('send_message', { message: 'Also list their revenue.', ...quiet })
   check(delivered.length === 4 && /state=(sent|queued)/.test(repeat.text), 'an exact repeat is delivered too: no dedup', repeat.text)
+  check(/state=queued/.test(repeat.text), 'the queued repeat is not anchored on the earlier copy', repeat.text)
+  hold = false
+  pickUp()
   check(
     /only check with get_reply/i.test(repeat.text) && /do not resend or reword/i.test(repeat.text),
     'the send result says to check with get_reply, not to resend',
@@ -156,9 +167,20 @@ try {
   check(delivered.length === 7 && !/REFUSED/.test(soon.text), 'a send right after another goes straight through', soon.text)
 
   setStatus('busy')
-  holdNext = true
+  hold = true
   const queued = await call('send_message', { message: 'Then file the notes.', ...quiet })
   check(delivered.length === 8 && /state=queued/.test(queued.text), 'a send to a busy session is queued', queued.text)
+  const queued2 = await call('send_message', { message: 'And update the tracker.', ...quiet })
+  check(delivered.length === 9 && /state=queued/.test(queued2.text), 'a second send queues behind it', queued2.text)
+
+  // The first queued prompt is picked up and starts work; the second still waits.
+  pickUp()
+  say('Filing the notes now.', ['Write'])
+  const firstQueued = await call('get_reply', { since: cursorOf(queued.text), wait_seconds: 5 })
+  check(/state=working/.test(firstQueued.text) && /Write/.test(firstQueued.text), 'get_reply on the first cursor reports the first prompt, not "queued"', firstQueued.text)
+  const second = await call('get_reply', { since: cursorOf(queued2.text), wait_seconds: 5 })
+  check(/state=queued/.test(second.text), 'get_reply on the second cursor still reports it queued', second.text)
+  hold = false
 } finally {
   await client.close()
   inbox.close()

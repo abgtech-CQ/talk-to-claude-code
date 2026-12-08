@@ -186,8 +186,11 @@ export async function readTurns(sessionId: string, options: ReadOptions = {}): P
  * message waits its turn, so everything the session emits meanwhile belongs to
  * the *previous* prompt and would be reported as if it were the answer.
  * Matching the delivered message gives an exact anchor instead.
+ *
+ * Only an entry at or after `sentAt` counts: the same text sent earlier landed
+ * earlier, and anchoring on that copy would report the earlier answer.
  */
-export async function findDeliveredAt(sessionId: string, body: string): Promise<string | undefined> {
+export async function findDeliveredAt(sessionId: string, body: string, sentAt: string): Promise<string | undefined> {
   const file = await findTranscript(sessionId)
   if (!file) return undefined
 
@@ -206,6 +209,8 @@ export async function findDeliveredAt(sessionId: string, body: string): Promise<
     if (entry.type !== 'user' || entry.origin?.kind !== 'peer') continue
     const content = entry.message?.content
     const text = typeof content === 'string' ? content : JSON.stringify(content ?? '')
+    if (!entry.timestamp) continue
+    if (entry.timestamp < sentAt) break
     if (text.includes(needle)) return entry.timestamp
   }
   return undefined

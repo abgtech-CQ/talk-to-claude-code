@@ -71,9 +71,9 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
  * this is opportunistic: it resolves at once against an idle session and gives
  * up quickly against a busy one rather than burning the caller's time budget.
  */
-async function anchorFor(session: LiveSession, message: string, fallback: string): Promise<string | undefined> {
+async function anchorFor(session: LiveSession, message: string, sentAt: string): Promise<string | undefined> {
   for (let i = 0; i < 8; i++) {
-    const at = await findDeliveredAt(session.sessionId, message)
+    const at = await findDeliveredAt(session.sessionId, message, sentAt)
     if (at) return at
     await sleep(375)
   }
@@ -87,8 +87,37 @@ async function anchorFor(session: LiveSession, message: string, fallback: string
  * Reporting those turns as the answer is the mis-attribution this guards
  * against: get_reply re-checks this on every poll and only starts reading from
  * the moment our prompt was actually picked up.
+ *
+ * Several sends can wait in one session's queue at once, so each is kept under
+ * every cursor the relay handed out for it while it was queued, per session,
+ * and get_reply looks up the one its cursor names.
  */
-const pendingDelivery = new Map<string, { text: string; sentAt: string }>()
+interface PendingPrompt {
+  text: string
+  sentAt: string
+}
+const pendingDelivery = new Map<string, Map<string, PendingPrompt>>()
+
+/** Entries older than this are dropped: no client still checks on them. */
+const PENDING_TTL_MS = 60 * 60_000
+
+/** Record `prompt` as still queued, reachable from `cursor`. */
+function addPending(sessionId: string, cursor: string, prompt: PendingPrompt): void {
+  const queue = pendingDelivery.get(sessionId) ?? new Map<string, PendingPrompt>()
+  for (const [key, entry] of queue) {
+    if (Date.now() - Date.parse(entry.sentAt) > PENDING_TTL_MS) queue.delete(key)
+  }
+  queue.set(cursor, prompt)
+  pendingDelivery.set(sessionId, queue)
+}
+
+/** The prompt left the queue: drop it under every cursor, leaving other sends alone. */
+function removePending(sessionId: string, prompt: PendingPrompt): void {
+  const queue = pendingDelivery.get(sessionId)
+  if (!queue) return
+  for (const [key, entry] of queue) if (entry === prompt) queue.delete(key)
+  if (queue.size === 0) pendingDelivery.delete(sessionId)
+}
 
 /** How long after a prompt a still-silent session counts as starting up, not finished. */
 const STARTUP_GRACE_MS = 12_000
@@ -795,8 +824,7 @@ export function createServer(): McpServer {
         const anchor = await anchorFor(target, delivered, sentAt)
         const cursor = anchor ?? sentAt
         const queued = anchor === undefined
-        if (queued) pendingDelivery.set(target.sessionId, { text: delivered, sentAt })
-        else pendingDelivery.delete(target.sessionId)
+        if (queued) addPending(target.sessionId, cursor, { text: delivered, sentAt })
         logCall('send_message.result', { session: label, cursor, anchored: anchor !== undefined, queued })
 
         return text(
@@ -864,11 +892,11 @@ export function createServer(): McpServer {
         // picked it up belongs to the previous request. Re-check delivery here
         // and move the cursor forward rather than reporting the wrong answer.
         const pollBudgetMs = budgetFor(wait_seconds ?? runtime.delaySeconds ?? NARRATION_WAIT_SECONDS, MIN_WAIT_SECONDS) * 1000
-        const pending = pendingDelivery.get(target.sessionId)
+        const pending = usable ? pendingDelivery.get(target.sessionId)?.get(since!) : undefined
         if (pending) {
-          const at = await findDeliveredAt(target.sessionId, pending.text)
+          const at = await findDeliveredAt(target.sessionId, pending.text, pending.sentAt)
           if (at) {
-            pendingDelivery.delete(target.sessionId)
+            removePending(target.sessionId, pending)
             if (at > from) from = at
           } else {
             const status = (await refresh(target)).status ?? 'unknown'
@@ -906,7 +934,7 @@ export function createServer(): McpServer {
             }
             // Idle without a trace of it: the message was consumed some other
             // way, or dropped. Stop withholding output on its account.
-            pendingDelivery.delete(target.sessionId)
+            removePending(target.sessionId, pending)
           }
         }
 
@@ -993,14 +1021,16 @@ export function createServer(): McpServer {
         }
 
         const anchored = await anchorFor(target, delivered, sentAt)
-        if (anchored === undefined) pendingDelivery.set(target.sessionId, { text: message, sentAt })
-        else pendingDelivery.delete(target.sessionId)
+        const queuedPrompt = anchored === undefined ? { text: message, sentAt } : undefined
+        if (queuedPrompt) addPending(target.sessionId, sentAt, queuedPrompt)
         const since = anchored ?? sentAt
         // Use what is left of the call ceiling. Anything that finishes inside it
         // needs no polling at all, which is the only path that cannot be
         // abandoned halfway.
         const budget = withinCeiling(budgetFor(timeout_seconds, ASK_FLOOR_SECONDS) * 1000, startedAt)
         const progress = await collectSince(target, since, budget, progressReporter(extra as HandlerExtra, server))
+        // Still queued: the cursor handed back must lead get_reply to this prompt too.
+        if (queuedPrompt && !progress.done) addPending(target.sessionId, progress.cursor, queuedPrompt)
         logCall('ask.result', { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
         return text(renderProgress(label, progress))
       } catch (err) {
