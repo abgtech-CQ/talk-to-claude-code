@@ -69,7 +69,7 @@ async function handleVoice(req: http.IncomingMessage, res: http.ServerResponse, 
         sendText(res, 400, 'Tell me what to ask.')
         return
       }
-      sendText(res, 200, await voiceAsk(session, message, Number(field('wait') ?? 20)))
+      sendText(res, 200, await voiceAsk(session, message, Number(field('wait') ?? 15)))
       return
     }
     if (url.pathname.startsWith('/voice/reply')) {

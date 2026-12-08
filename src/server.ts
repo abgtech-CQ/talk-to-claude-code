@@ -91,14 +91,92 @@ async function anchorFor(session: LiveSession, message: string, fallback: string
 const pendingDelivery = new Map<string, { text: string; sentAt: string }>()
 
 /**
- * The last prompt delivered to each session, to catch a client re-sending one.
+ * The last prompt this relay sent to each session, while it may still be running.
  *
- * Clients do re-send — after a short return, or when they lose track of a call.
- * Two copies of the same request queue up behind each other, so the answers
- * arrive shifted by one and every later poll reports the wrong one. Refusing the
- * duplicate while the first is still in flight is cheaper than untangling that.
+ * Voice clients re-send: after a state=working return they call ask again, often
+ * reworded (twelve copies of one question in two minutes on 7 Dec), and every
+ * copy queues another turn. So any new send is refused while this one is
+ * unfinished, whatever its wording.
  */
-const lastSend = new Map<string, { text: string; sentAt: string; cursor: string }>()
+interface SentPrompt {
+  sentAt: string
+  cursor: string
+  /** Still being written to the session; its cursor is not known yet. */
+  inFlight: boolean
+}
+const lastSend = new Map<string, SentPrompt>()
+
+interface SendClaim {
+  entry: SentPrompt
+  /** Put back what was there before, if this send did not land and nothing newer replaced it. */
+  release: () => void
+}
+
+/**
+ * Claim a session for a new send, or name the unfinished send that blocks it.
+ *
+ * The claim is taken before anything is awaited, so two overlapping calls
+ * cannot both get through. A prior send counts as finished once a check saw the
+ * session finish after it (see sendFinished), or when the session reads idle
+ * and the send is past its start-up moment, during which a session that has
+ * just taken a prompt can still read idle. `force` (an explicit interrupt)
+ * skips the check but still takes the claim.
+ */
+async function claimSend(
+  session: LiveSession,
+  force: boolean,
+): Promise<{ claim: SendClaim; blockedBy?: undefined } | { claim?: undefined; blockedBy: SentPrompt }> {
+  const id = session.sessionId
+  const prior = lastSend.get(id)
+  if (!force && prior?.inFlight) return { blockedBy: prior }
+
+  const entry: SentPrompt = { sentAt: new Date().toISOString(), cursor: '', inFlight: true }
+  lastSend.set(id, entry)
+  const release = () => {
+    if (lastSend.get(id) !== entry) return
+    if (prior) lastSend.set(id, prior)
+    else lastSend.delete(id)
+  }
+  if (!force && prior) {
+    let unfinished: boolean
+    try {
+      unfinished =
+        Date.now() - Date.parse(prior.sentAt) < STARTUP_GRACE_MS || (await refresh(session)).status !== 'idle'
+    } catch (err) {
+      release()
+      throw err
+    }
+    if (unfinished) {
+      release()
+      return { blockedBy: prior }
+    }
+  }
+  return { claim: { entry, release } }
+}
+
+/**
+ * A check that started at `from` saw the session finish: the relay's send from
+ * before that point is done, so it stops blocking. A newer send keeps its claim.
+ */
+function sendFinished(sessionId: string, from: string): void {
+  const prior = lastSend.get(sessionId)
+  if (prior && !prior.inFlight && (prior.cursor || prior.sentAt) <= from) lastSend.delete(sessionId)
+}
+
+/** What a refused send returns: say it is still working, and point at get_reply. */
+function refusal(tool: string, label: string, prior: SentPrompt, startedAt: number): ReturnType<typeof text> {
+  const waited = Math.max(0, Math.round((Date.now() - Date.parse(prior.sentAt)) / 1000))
+  logCall(`${tool}.refused`, { session: label, priorAgeSeconds: waited, durationMs: Date.now() - startedAt })
+  const since = prior.cursor || prior.sentAt
+  return text(
+    `[session=${label} state=working elapsed=${waited}s cursor="${since}"]\n` +
+      `SPEAK: ${label} is still working on your last request.\n` +
+      'REFUSED: nothing was sent. The last request is still running, and sending another one, in any ' +
+      `wording, would queue a second turn. To hear how it is going, call get_reply with since="${since}". ` +
+      'Only if the user wants to cancel it and do something else, send their words with send_message and ' +
+      'interrupt=true.',
+  )
+}
 
 /** How long after a prompt a still-silent session counts as starting up, not finished. */
 const STARTUP_GRACE_MS = 12_000
@@ -117,7 +195,7 @@ const STARTUP_GRACE_MS = 12_000
 const runtime = {
   /** Ceiling a poll waits before returning; falls back to NARRATION_WAIT_SECONDS. */
   delaySeconds: undefined as number | undefined,
-  /** Whether get_reply should keep polling and reporting on its own while a session works. */
+  /** Whether a still-working result tells the client to say its line and make one more check. */
   periodicUpdates: true,
   /** Make the session restate the plan and wait for the user's go-ahead before acting. */
   confirmPlan: true,
@@ -135,7 +213,7 @@ const ONBOARDING =
   '\n\nFIRST — before driving any session, the user has not set their watching preferences yet. ' +
   'Ask them these three short questions out loud, then call set_preferences with their answers:\n' +
   '  1. Do you want me to update you periodically while Claude works?\n' +
-  '  2. If yes, how often — 30s, 1 minute, …?\n' +
+  '  2. If yes, how often: every 10 or 15 seconds? (15 is the longest a call can wait)\n' +
   '  3. Do you want to confirm before each action? (Claude would restate what it understood and lay out ' +
   'its plan for you to approve before starting.)\n' +
   'These preferences are applied automatically by this relay on every request — you do NOT configure or ' +
@@ -143,18 +221,24 @@ const ONBOARDING =
   'message more than the one session the user is actually working on. Just ask the user, call ' +
   'set_preferences, and wait for their first real request.'
 
-const MAX_WAIT_SECONDS = 50
+/**
+ * Hard ceiling on how long any tool call may take, end to end.
+ *
+ * The Claude app's voice mode fails a tool call that runs past about 30 seconds,
+ * so every call returns well inside 20s: waits are clamped to what is left of
+ * this ceiling after sending and anchoring.
+ */
+const CALL_CEILING_MS = 16_000
+
+const MAX_WAIT_SECONDS = 15
 
 /**
  * get_reply is capped tighter than the client deadline allows, so each return is
  * an opportunity for the client to say something to a user who may be driving.
- *
- * Do not shorten this further. Halving the wait doubles the number of polls a
- * task needs, and clients abandon the loop somewhere in that sequence: at 25-30s
- * one client polled 16 and 18 times to completion, at 12s it stopped after 3 and
- * missed an answer that landed five seconds later.
+ * Set to the same 15s ceiling as MAX_WAIT_SECONDS so a poll never crosses the
+ * Claude app's ~30s voice tool-call limit.
  */
-const NARRATION_WAIT_SECONDS = 30
+const NARRATION_WAIT_SECONDS = 15
 
 /**
  * Floor on how long a poll waits, whatever the client asks for.
@@ -171,41 +255,21 @@ const MIN_WAIT_SECONDS = 5
  * ask blocks longer than get_reply, and ignores a client asking for less.
  *
  * Polling is the fragile part — clients abandon the loop — so the best outcome
- * is a task that fits in the first call and never needs one. Sitting close to
- * the 60s client deadline buys that for most short requests; progress
- * notifications still report activity while it waits.
+ * is a task that fits in the first call and never needs one. The wait is then
+ * clamped to what CALL_CEILING_MS leaves after sending and anchoring.
  */
-const ASK_FLOOR_SECONDS = 40
+const ASK_FLOOR_SECONDS = 15
+
+/** Clamp a wait so the whole call, started at `startedAt`, stays inside CALL_CEILING_MS. */
+function withinCeiling(budgetMs: number, startedAt: number): number {
+  return Math.max(1_000, Math.min(budgetMs, CALL_CEILING_MS - (Date.now() - startedAt)))
+}
 
 /** How often to emit a progress notification while the session is thinking. */
 const HEARTBEAT_MS = 5_000
 
-/**
- * Budget for a client that subscribed to progress notifications.
- *
- * The 60s ceiling exists because an idle request times out. A client that sets
- * resetTimeoutOnProgress restarts that clock on every notification, and this
- * server heartbeats every 5s — so such a client can be held for the length of
- * the task itself, and one call returns the finished answer with no polling.
- * Polling is where answers get lost, so this is worth reaching for.
- *
- * Off by default, because holding the call is the wrong trade for a voice user:
- * the client speaks tool *results*, and says nothing at all while one is in
- * flight. A held call buys a single answer at the cost of minutes of silence,
- * so short calls that return something sayable win. Set
- * CLAUDE_REMOTE_MCP_LONG_WAIT=240 for a client that renders progress instead.
- */
-function longWaitSeconds(): number {
-  const raw = process.env.CLAUDE_REMOTE_MCP_LONG_WAIT
-  if (raw === undefined) return 0
-  const parsed = Number(raw)
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
-}
-
-/** The ceiling for this call: long only if the client is listening for progress. */
-function budgetFor(extra: HandlerExtra | undefined, requested: number | undefined, floor: number): number {
-  const long = wantsProgress(extra) ? longWaitSeconds() : 0
-  if (long > 0) return Math.max(floor, requested ?? long, long)
+/** The wait for this call, between `floor` and MAX_WAIT_SECONDS. */
+function budgetFor(requested: number | undefined, floor: number): number {
   return Math.max(floor, Math.min(requested ?? MAX_WAIT_SECONDS, MAX_WAIT_SECONDS))
 }
 
@@ -285,37 +349,35 @@ const VERBATIM =
   "see the user's exact words. Only compose your own wording if the user explicitly asked you to."
 
 /**
- * An unfinished result is the failure point in practice: clients treat it as an
- * answer and stop. So it is phrased as an unmet obligation, not as information —
- * and it says explicitly not to close the turn, because that is the behaviour
- * that strands the user.
+ * What the client does after a state=working result: one more check.
+ *
+ * A voice client only gets a turn when the user speaks or a tool call returns,
+ * and it moves a long call to the background after about 10s. So each result
+ * asks for exactly one further get_reply, which returns only when there is
+ * something new. If the client backgrounds it, the user can talk meanwhile and
+ * the returning call gives the client its next turn. Nothing here may hold the
+ * turn open or ask the user whether to keep waiting.
+ *
+ * `hasNews` is false when the call ran out its wait with nothing new: then there
+ * is nothing to say, and the client checks again without speaking.
  */
-// The session is still working: keep polling on a fixed cadence and report each
-// update on your own, without asking the user to continue each time. This is
-// what "check in every X seconds" means — the interval is the poll wait, set
-// with set_delay. Ending the turn after one poll is the failure to avoid.
-const CONTINUE_DIRECTIVE = (cursor: string) => {
+const NEXT_CHECK_DIRECTIVE = (cursor: string, hasNews: boolean) => {
   if (!runtime.periodicUpdates) {
     return (
-      `NOT DONE. Tell the user the SPEAK line above, then stop — they did not ask for updates. ` +
-      `Only check again if they ask, by calling get_reply with since="${cursor}". Never re-send the prompt.`
+      `Not finished yet. ${hasNews ? 'Tell the user the SPEAK line above, then stop' : 'Say nothing and stop'}: ` +
+      `they did not ask for updates. Check again only when they ask, with get_reply since="${cursor}". ` +
+      'Never re-send the prompt.'
     )
   }
-  const every = runtime.delaySeconds ?? NARRATION_WAIT_SECONDS
-  // One poll per turn: report where it's at, then ASK the user whether to keep
-  // waiting, and END THE TURN so they can answer. Do NOT loop on your own —
-  // that is the auto-loop the client acknowledges but never actually holds. The
-  // next get_reply blocks ~every seconds server-side and returns the next
-  // update, so the user gets a check-in each interval, on their say-so.
   return (
-    `NOT DONE. Tell the user, in one short sentence, where it's at (the SPEAK line above), then ASK them: ` +
-    `keep waiting, or stop? END YOUR TURN there so they can answer — do NOT poll again on your own. ` +
-    `Route their reply: if it just means keep waiting ("continue", "oui", "attends", "encore"), FIRST say a ` +
-    `short spoken acknowledgement out loud ("ok, j'attends" / "ok, on continue") so they are not left in ` +
-    `silence, THEN call get_reply again with since="${cursor}" — it waits about ${every}s before the next ` +
-    `update. Do NOT send those words to the session. Send to the session only a genuinely new instruction ` +
-    `or an answer to a question it asked. If they say stop, stop (the session keeps working regardless). ` +
-    `Never re-send the prompt.`
+    (hasNews
+      ? 'Not finished yet. Say the SPEAK line above out loud in one short sentence. '
+      : 'Nothing new yet, so say nothing out loud. ') +
+    `Then make ONE MORE CHECK: a single get_reply call with since="${cursor}", and nothing else after it in ` +
+    'this turn. That call waits until there is something new (a step, a question, or the finish), so it is ' +
+    'fine if it runs in the background; when it returns, follow the directive in its result. Do not ask the ' +
+    'user whether to keep waiting. If the user says something meanwhile, deal with that first: a new ' +
+    'instruction or an answer goes to send_message. Never re-send the prompt.'
   )
 }
 
@@ -366,6 +428,7 @@ export async function collectSince(
   since: string,
   budgetMs: number,
   onActivity?: (summary: string, count: number) => void,
+  options: { returnOnStep?: boolean } = {},
 ): Promise<Progress> {
   // Heartbeat while the session is quiet. A client that opted into progress
   // notifications can reset its request deadline on each one, and a voice
@@ -396,7 +459,14 @@ export async function collectSince(
   let waitingStreak = status === 'waiting' ? 1 : 0
   const blocked = () => waitingStreak >= 2
 
-  while (!settled() && !blocked() && Date.now() < deadline) {
+  // A new step while the session is still busy is news worth returning for.
+  // An idle session is left to the settle check instead, so a finish is
+  // reported as finished, with its answer, rather than as one more step.
+  // A waiting session is left to the block check, which reads the question it is parked on.
+  const stepped = () =>
+    options.returnOnStep === true && turns.length > 0 && status !== 'idle' && status !== 'waiting'
+
+  while (!settled() && !blocked() && !stepped() && Date.now() < deadline) {
     await sleep(750)
     turns = await readTurns(session.sessionId, { since, limit: 50 })
     status = (await refresh(session)).status ?? 'unknown'
@@ -563,10 +633,9 @@ function renderProgress(label: string, progress: Progress): string {
   if (progress.turns.length === 0) {
     return progress.done
       ? `${header}\nFinished, with no new output since that cursor.`
-      : `${header}\nSPEAK: ${label} is still on it, ${progress.elapsedSeconds}s in, nothing to report yet.` +
-        `${blocked}\n${CONTINUE_DIRECTIVE(progress.cursor)}\n` +
-        '(No visible step yet is normal: a session reads and thinks for a minute before its first output, ' +
-        'and a real task runs five to ten minutes.)'
+      : `${header}\nNothing new since that cursor, ${progress.elapsedSeconds}s in. That is normal: a session ` +
+        'reads and thinks for a minute before its first visible step, and a real task runs five to ten minutes.\n' +
+        NEXT_CHECK_DIRECTIVE(progress.cursor, false)
   }
   if (progress.done) {
     const closing = progress.awaitingAnswer ? ANSWER_DIRECTIVE(label) : RELAY_FOOTER
@@ -581,8 +650,8 @@ function renderProgress(label: string, progress: Progress): string {
   // spoken and everything meant for the client is kept below it and terse.
   const now = speak(progress.turns[progress.turns.length - 1]!)
   return (
-    `${header}\nSPEAK: ${label} works on it — ${now}. (${progress.elapsedSeconds}s)${blocked}\n\n` +
-    `${CONTINUE_DIRECTIVE(progress.cursor)}\n\n${formatTurns(progress.turns)}`
+    `${header}\nSPEAK: ${label} works on it: ${now}. (${progress.elapsedSeconds}s)${blocked}\n\n` +
+    `${NEXT_CHECK_DIRECTIVE(progress.cursor, true)}\n\n${formatTurns(progress.turns)}`
   )
 }
 
@@ -603,27 +672,33 @@ export function createServer(): McpServer {
         'before sending any work. Ask them, out loud, three short questions and then call set_preferences ' +
         'with their answers:\n' +
         '  1. Do you want me to update you periodically while Claude works?\n' +
-        '  2. If yes, how often — 30s, 1 minute, …? (map to interval_seconds)\n' +
+        '  2. If yes, how often: every 10 or 15 seconds? (map to interval_seconds; 15 is the maximum)\n' +
         '  3. Do you want to confirm before each action? If yes, Claude will restate what it understood and ' +
         'lay out its plan for you to approve before starting (a result to hear, not a form). \n' +
         'Do not re-ask on later requests in the same conversation; the preferences stick.\n\n' +
-        'Workflow: call list_sessions first — it names the sessions you can drive. For a quick ' +
-        'question use ask. For real work use send_message, which returns a cursor, then call get_reply in a ' +
-        'loop with that cursor until it reports finished. Sessions take minutes on substantial tasks, so ' +
-        'expect several get_reply calls; each one returns the tools the session used, which is how you report ' +
-        'progress. Never re-send a prompt because a call returned early — that queues the work twice.\n\n' +
+        'Workflow: call list_sessions first; it names the sessions you can drive. For a quick ' +
+        'question use ask. For real work use send_message, which returns a cursor, then check on it with ' +
+        'get_reply and that cursor. Each get_reply is one check: it returns when there is something new (a ' +
+        'step, a question, or the finish), and its result says what to do next. Sessions take minutes on ' +
+        'substantial tasks, so a task takes several checks; each one returns the tools the session used, which ' +
+        'is how you report progress. Never re-send a prompt because a call returned early: while it is ' +
+        'unfinished, ask and send_message refuse a new send.\n\n' +
         'A result can come back state=needs_answer instead of finished. That means the session stopped to ask ' +
         'the user something and is idle waiting on them — the task is not done. Put its question to the user, ' +
         'wait for their reply, and send that reply back with send_message. Never answer on their behalf.\n\n' +
-        'Every call here returns within about 45 seconds by design, because MCP clients abort a request at 60. ' +
-        'A short return is normal and is not a failure: state=working means the session is still busy and you ' +
-        'must call get_reply again with the cursor. Sending the prompt again instead will run the work twice ' +
-        'and still not produce an answer.\n\n' +
+        'Every call here returns within about 17 seconds by design, because voice clients fail a tool call ' +
+        'that runs past about 30. ' +
+        'A short return is normal and is not a failure: state=working means the session is still busy, and ' +
+        'the next step is one more get_reply with the cursor. Sending the prompt again instead is refused.\n\n' +
         'Keep it brief out loud. This is often driven by voice, so do not read identifiers, paths or version numbers aloud unless asked — names are enough. Tools take a detailed flag when the user wants more.\n\n' +
-        'Every result starts with a SPEAK line. Say that line to the user, out loud, as it is — it is written ' +
-        'to be spoken and kept to one sentence. Everything below it is for you, not for them: never read the ' +
-        'directives, cursors or transcripts aloud. Then poll again. One short spoken line every 30s or so is ' +
-        'the target; silence for a minute reads as a breakdown even while work progresses.\n\n' +
+        'When a result has a SPEAK line, say that line to the user, out loud, as it is: it is written to be ' +
+        'spoken and kept to one sentence. A result with nothing new has no SPEAK line; then say nothing. ' +
+        'Everything else in a result is for you, not for them: never read the directives, cursors or ' +
+        'transcripts aloud. While the session is working, follow the directive: one more get_reply, and ' +
+        'nothing else in that turn. That call waits until there is something new, so if your client moves it ' +
+        'to the background, let it; when it returns, you get your next turn and do the same again. Never hold ' +
+        'your turn open with a run of calls, and never ask the user whether to keep waiting. If the user ' +
+        'speaks meanwhile, deal with what they said first.\n\n' +
         'Be patient. These sessions edit code and run builds: five to ten minutes for one request is ordinary, ' +
         'and the first minute often produces no visible step at all. Several polls returning no new output do ' +
         'NOT mean it has stalled — the elapsed counter in each result shows it is still running. Give up only ' +
@@ -744,10 +819,12 @@ export function createServer(): McpServer {
         ROUTING_RULE +
         'Queue a prompt in a running session and return immediately with a cursor. The message enters that ' +
         'session as if typed, so it is also visible to any Remote Control client watching it. ' +
-        'Follow up with get_reply, passing the cursor as `since`, to watch the session work. ' +
-        'Prefer this over ask for anything long-running. Send only the user\'s actual request, to the one ' +
-        'session they are working on — never a setup or "prepare yourself" message, and never a broadcast to ' +
-        'several sessions. Confirm-before-action is applied automatically; you do not need to arrange it.',
+        'Follow up with get_reply, passing the cursor as `since`, to hear how the session is doing. ' +
+        'Prefer this over ask for anything long-running. While a request the relay sent is unfinished, a new ' +
+        'send is refused, however it is worded, unless interrupt is true. Send only the user\'s actual ' +
+        'request, to the one session they are working on: never a setup or "prepare yourself" message, and ' +
+        'never a broadcast to several sessions. Confirm-before-action is applied automatically; you do not ' +
+        'need to arrange it.',
       inputSchema: {
         session: z.string().describe('Session name, session id (or unique prefix), or pid.'),
         message: z.string().min(1).describe(VERBATIM),
@@ -777,32 +854,21 @@ export function createServer(): McpServer {
       },
     },
     async ({ session, message, plain_questions, confirm, interrupt }) => {
+      const startedAt = Date.now()
       describeClientOnce(server)
       logCall('send_message', { session, message: brief(message), plainQ: plain_questions !== false })
+      let claim: SendClaim | undefined
       try {
         const target = await resolveSession(session)
         assertWritable(target)
 
         const label = target.label
 
-        // Refuse an exact repeat while the first copy is still unanswered.
-        const previous = lastSend.get(target.sessionId)
-        if (previous && previous.text === message) {
-          const busy = (await refresh(target)).status !== 'idle'
-          if (busy || pendingDelivery.has(target.sessionId)) {
-            const waited = Math.max(0, Math.round((Date.now() - Date.parse(previous.sentAt)) / 1000))
-            logCall('send_message.duplicate', { session: label, waited })
-            return text(
-              `[session=${label} state=working elapsed=${waited}s cursor="${previous.cursor}"]\n` +
-                'ALREADY DELIVERED — do NOT send this again and do NOT retry. It was delivered ' +
-                `${waited}s ago and is running; re-sending runs the work twice. This is not an error to work ` +
-                `around. To see where it is, call get_reply with since="${previous.cursor}". If you meant to ` +
-                `answer the session's question, send the ANSWER, not the same message again.`,
-            )
-          }
-        }
+        const claimed = await claimSend(target, interrupt === true)
+        if (claimed.blockedBy) return refusal('send_message', label, claimed.blockedBy, startedAt)
+        claim = claimed.claim
 
-        const sentAt = new Date().toISOString()
+        const sentAt = claim.entry.sentAt
         const doConfirm = confirm !== false && runtime.confirmPlan
         const delivered =
           message +
@@ -810,21 +876,27 @@ export function createServer(): McpServer {
           (doConfirm ? CONFIRM_PLAN_NOTE : '')
         const result = await sendUserMessage(target, delivered, {
           receipts,
-          receiptTimeoutMs: 3000,
+          receiptTimeoutMs: 2000,
           interrupt: interrupt === true,
         })
 
         if (result.status && result.status !== 'delivered') {
+          claim.release()
           logCall('send_message.result', { session: label, status: result.status })
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
+        // Delivered: from here on the claim stands, whatever happens while anchoring.
+        const sent = claim.entry
+        sent.cursor = sentAt
+        sent.inFlight = false
+        claim = undefined
 
         const anchor = await anchorFor(target, delivered, sentAt)
         const cursor = anchor ?? sentAt
         const queued = anchor === undefined
         if (queued) pendingDelivery.set(target.sessionId, { text: delivered, sentAt })
         else pendingDelivery.delete(target.sessionId)
-        lastSend.set(target.sessionId, { text: message, sentAt, cursor })
+        sent.cursor = cursor
         logCall('send_message.result', { session: label, cursor, anchored: anchor !== undefined, queued })
 
         return text(
@@ -834,9 +906,11 @@ export function createServer(): McpServer {
               : '') +
             'Prompt delivered. You will NOT receive the answer here.\n' +
             `Next required call: get_reply session="${label}" since="${cursor}"\n` +
-            'Repeat that call until it reports state=finished. Do not re-send this prompt.',
+            'It returns when there is something new; follow the directive in its result. Do not re-send ' +
+            'this prompt: until the session finishes, another send is refused.',
         )
       } catch (err) {
+        claim?.release()
         return failure(err)
       }
     },
@@ -845,13 +919,14 @@ export function createServer(): McpServer {
   server.registerTool(
     'get_reply',
     {
-      title: 'Poll a session for new output',
+      title: 'Check a session for new output',
       description:
-        'Watch a session and return whatever it produced since the given cursor, along with a fresh cursor. ' +
-        'Blocks for at most wait_seconds, then returns what it has — so call it repeatedly to follow a long task. ' +
-        'The result says whether the session finished or is still working. If it is still working, call this ' +
-        'again with the returned cursor. Assistant turns list the tools the session used, which is the ' +
-        'progress signal while a task is underway.',
+        'Check a session once: wait for the next new thing since the given cursor (a step, a question, or ' +
+        'the finish) and return it with a fresh cursor. Returns as soon as one happens, or after at most ' +
+        'wait_seconds with nothing new. The result says whether the session finished or is still working, ' +
+        'and what to do next: while it is working, that is one more check with the returned cursor, not a ' +
+        'run of calls. Assistant turns list the tools the session used, which is the progress signal while ' +
+        'a task is underway.',
       inputSchema: {
         session: z.string().describe('Session name, session id (or unique prefix), or pid.'),
         since: z
@@ -865,12 +940,14 @@ export function createServer(): McpServer {
           .max(NARRATION_WAIT_SECONDS)
           .optional()
           .describe(
-            'How long to wait before returning (default from set_delay, else 25; floor 20). A ceiling — ' +
-              'returns as soon as the session settles.',
+            `How long to wait before returning (default from set_delay, else ${NARRATION_WAIT_SECONDS}; ` +
+              `floor ${MIN_WAIT_SECONDS}, max ${NARRATION_WAIT_SECONDS}). A ceiling: returns as soon as there is ` +
+              'something new.',
           ),
       },
     },
     async ({ session, since, wait_seconds }, extra) => {
+      const startedAt = Date.now()
       describeClientOnce(server)
       logCall('get_reply', { session, since, wait_seconds, progress: wantsProgress(extra as HandlerExtra) })
       try {
@@ -887,7 +964,7 @@ export function createServer(): McpServer {
         // If the last prompt was still queued, everything before the session
         // picked it up belongs to the previous request. Re-check delivery here
         // and move the cursor forward rather than reporting the wrong answer.
-        const pollBudgetMs = budgetFor(extra as HandlerExtra, wait_seconds ?? runtime.delaySeconds ?? NARRATION_WAIT_SECONDS, MIN_WAIT_SECONDS) * 1000
+        const pollBudgetMs = budgetFor(wait_seconds ?? runtime.delaySeconds ?? NARRATION_WAIT_SECONDS, MIN_WAIT_SECONDS) * 1000
         const pending = pendingDelivery.get(target.sessionId)
         if (pending) {
           const at = await findDeliveredAt(target.sessionId, pending.text)
@@ -920,12 +997,12 @@ export function createServer(): McpServer {
               // Otherwise it is genuinely working through earlier work. Hold for
               // the poll budget instead of returning at once, or the client
               // hammers this branch several times a second.
-              await sleep(Math.min(pollBudgetMs, 30_000))
+              await sleep(withinCeiling(pollBudgetMs, startedAt))
               logCall('get_reply.result', { session: label, state: 'queued', waited })
               return text(
                 `[session=${label} state=queued status=${status} elapsed=${waited}s cursor="${from}"]\n` +
                   `SPEAK: ${label} is finishing something else first; your request is next in line.\n` +
-                  `${CONTINUE_DIRECTIVE(from)}`,
+                  NEXT_CHECK_DIRECTIVE(from, true),
               )
             }
             // Idle without a trace of it: the message was consumed some other
@@ -942,9 +1019,11 @@ export function createServer(): McpServer {
         const progress = await collectSince(
           target,
           from,
-          pollBudgetMs,
+          withinCeiling(pollBudgetMs, startedAt),
           progressReporter(extra as HandlerExtra, server),
+          { returnOnStep: true },
         )
+        if (progress.done) sendFinished(target.sessionId, from)
         logCall('get_reply.result', { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
         return text(renderProgress(label, progress) + damaged)
       } catch (err) {
@@ -960,8 +1039,9 @@ export function createServer(): McpServer {
       description:
         ROUTING_RULE +
         'Send a prompt and wait for the answer in one call. Best for short questions. If the session is still ' +
-        'working when the wait runs out, this returns the output so far plus a cursor — continue with get_reply ' +
-        'rather than calling ask again, which would send the prompt a second time.',
+        'working when the wait runs out, this returns the output so far plus a cursor: continue with get_reply. ' +
+        'While that request is unfinished, ask and send_message refuse any new send, however it is worded, ' +
+        'because a second copy would queue a second turn.',
       inputSchema: {
         session: z.string().describe('Session name, session id (or unique prefix), or pid.'),
         message: z.string().min(1).describe(VERBATIM),
@@ -987,45 +1067,59 @@ export function createServer(): McpServer {
           .optional()
           .describe(
             `How long to wait for the answer before returning partial output and a cursor (default and max ` +
-              `${MAX_WAIT_SECONDS}s; values below ${ASK_FLOOR_SECONDS} are raised to it). Do not shorten this: ` +
-              'an answer that arrives inside this call needs no polling at all, and polling is where answers ' +
-              'get lost. The 60s client deadline is the only reason it is not longer.',
+              `${MAX_WAIT_SECONDS}s; values below ${ASK_FLOOR_SECONDS} are raised to it). The whole call ` +
+              'returns within about 17s, because voice clients fail a tool call that runs past about 30s.',
           ),
       },
     },
     async ({ session, message, plain_questions, confirm, timeout_seconds }, extra) => {
+      const startedAt = Date.now()
       describeClientOnce(server)
       logCall('ask', { session, message: brief(message), timeout_seconds, progress: wantsProgress(extra as HandlerExtra) })
+      let claim: SendClaim | undefined
       try {
         const target = await resolveSession(session)
         assertWritable(target)
 
-        const sentAt = new Date().toISOString()
+        const claimed = await claimSend(target, false)
+        if (claimed.blockedBy) return refusal('ask', target.label, claimed.blockedBy, startedAt)
+        claim = claimed.claim
+
+        const sentAt = claim.entry.sentAt
         const doConfirm = confirm !== false && runtime.confirmPlan
         const delivered =
           message +
           (plain_questions === false ? '' : PLAIN_QUESTIONS_NOTE) +
           (doConfirm ? CONFIRM_PLAN_NOTE : '')
-        const result = await sendUserMessage(target, delivered, { receipts, receiptTimeoutMs: 3000 })
+        const result = await sendUserMessage(target, delivered, { receipts, receiptTimeoutMs: 2000 })
         const label = target.label
 
         if (result.status && result.status !== 'delivered') {
+          claim.release()
           logCall('ask.result', { session: label, status: result.status })
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
+        // Delivered: from here on the claim stands, whatever happens while anchoring.
+        const sent = claim.entry
+        sent.cursor = sentAt
+        sent.inFlight = false
+        claim = undefined
 
         const anchored = await anchorFor(target, delivered, sentAt)
         if (anchored === undefined) pendingDelivery.set(target.sessionId, { text: message, sentAt })
         else pendingDelivery.delete(target.sessionId)
         const since = anchored ?? sentAt
-        // Use the whole window a client allows. Anything that finishes inside it
+        sent.cursor = since
+        // Use what is left of the call ceiling. Anything that finishes inside it
         // needs no polling at all, which is the only path that cannot be
         // abandoned halfway.
-        const budget = budgetFor(extra as HandlerExtra, timeout_seconds, ASK_FLOOR_SECONDS) * 1000
+        const budget = withinCeiling(budgetFor(timeout_seconds, ASK_FLOOR_SECONDS) * 1000, startedAt)
         const progress = await collectSince(target, since, budget, progressReporter(extra as HandlerExtra, server))
+        if (progress.done) sendFinished(target.sessionId, since)
         logCall('ask.result', { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
         return text(renderProgress(label, progress))
       } catch (err) {
+        claim?.release()
         return failure(err)
       }
     },
@@ -1048,9 +1142,11 @@ export function createServer(): McpServer {
           .number()
           .int()
           .min(5)
-          .max(50)
+          .max(MAX_WAIT_SECONDS)
           .optional()
-          .describe('How often to update, in seconds (5–50), when periodic_updates is on. It waits this long.'),
+          .describe(
+            `How often to update, in seconds (5–${MAX_WAIT_SECONDS}), when periodic_updates is on. It waits this long.`,
+          ),
         confirm_before_action: z
           .boolean()
           .optional()
@@ -1079,10 +1175,15 @@ export function createServer(): McpServer {
     {
       title: 'Set the update interval',
       description:
-        'Shortcut for the update interval alone (5–55s), a ceiling — a call returns sooner once the session ' +
-        'settles. Equivalent to set_preferences with interval_seconds.',
+        `Shortcut for the update interval alone (5–${MAX_WAIT_SECONDS}s), a ceiling: a call returns sooner ` +
+        'once the session settles. Equivalent to set_preferences with interval_seconds.',
       inputSchema: {
-        seconds: z.number().int().min(5).max(50).describe('Interval in seconds, 5 to 50 (it waits this long).'),
+        seconds: z
+          .number()
+          .int()
+          .min(5)
+          .max(MAX_WAIT_SECONDS)
+          .describe(`Interval in seconds, 5 to ${MAX_WAIT_SECONDS} (it waits this long).`),
       },
     },
     async ({ seconds }) => {
