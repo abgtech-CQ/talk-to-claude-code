@@ -24,7 +24,10 @@ function Get-ServerProcess {
     if (-not (Test-Path $PidFile)) { return $null }
     $id = [int](Get-Content $PidFile -Raw)
     $p = Get-Process -Id $id -ErrorAction SilentlyContinue
-    if ($p -and $p.ProcessName -eq 'node') { return $p }
+    if (-not $p -or $p.ProcessName -ne 'node') { return $null }
+    # After a reboot the saved pid can belong to an unrelated node process: only claim ours.
+    $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue).CommandLine
+    if ($cmd -and $cmd.Contains((Join-Path $Root 'dist\index.js')) -and $cmd.Contains('--http')) { return $p }
     return $null
 }
 

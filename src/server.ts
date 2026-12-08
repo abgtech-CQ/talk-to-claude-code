@@ -116,9 +116,11 @@ interface SendClaim {
  * Claim a session for a new send, or name the unfinished send that blocks it.
  *
  * The claim is taken before anything is awaited, so two overlapping calls
- * cannot both get through. Finished is read from the session itself at this
- * moment: idle, with nothing of ours still queued or being written. `force`
- * (an explicit interrupt) skips the check but still takes the claim.
+ * cannot both get through. A prior send counts as finished once a check saw the
+ * session finish after it (see sendFinished), or when the session reads idle
+ * and the send is past its start-up moment, during which a session that has
+ * just taken a prompt can still read idle. `force` (an explicit interrupt)
+ * skips the check but still takes the claim.
  */
 async function claimSend(
   session: LiveSession,
@@ -135,11 +137,30 @@ async function claimSend(
     if (prior) lastSend.set(id, prior)
     else lastSend.delete(id)
   }
-  if (!force && prior && (pendingDelivery.has(id) || (await refresh(session)).status !== 'idle')) {
-    release()
-    return { blockedBy: prior }
+  if (!force && prior) {
+    let unfinished: boolean
+    try {
+      unfinished =
+        Date.now() - Date.parse(prior.sentAt) < STARTUP_GRACE_MS || (await refresh(session)).status !== 'idle'
+    } catch (err) {
+      release()
+      throw err
+    }
+    if (unfinished) {
+      release()
+      return { blockedBy: prior }
+    }
   }
   return { claim: { entry, release } }
+}
+
+/**
+ * A check that started at `from` saw the session finish: the relay's send from
+ * before that point is done, so it stops blocking. A newer send keeps its claim.
+ */
+function sendFinished(sessionId: string, from: string): void {
+  const prior = lastSend.get(sessionId)
+  if (prior && !prior.inFlight && (prior.cursor || prior.sentAt) <= from) lastSend.delete(sessionId)
 }
 
 /** What a refused send returns: say it is still working, and point at get_reply. */
@@ -441,7 +462,9 @@ export async function collectSince(
   // A new step while the session is still busy is news worth returning for.
   // An idle session is left to the settle check instead, so a finish is
   // reported as finished, with its answer, rather than as one more step.
-  const stepped = () => options.returnOnStep === true && turns.length > 0 && status !== 'idle'
+  // A waiting session is left to the block check, which reads the question it is parked on.
+  const stepped = () =>
+    options.returnOnStep === true && turns.length > 0 && status !== 'idle' && status !== 'waiting'
 
   while (!settled() && !blocked() && !stepped() && Date.now() < deadline) {
     await sleep(750)
@@ -862,15 +885,18 @@ export function createServer(): McpServer {
           logCall('send_message.result', { session: label, status: result.status })
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
+        // Delivered: from here on the claim stands, whatever happens while anchoring.
+        const sent = claim.entry
+        sent.cursor = sentAt
+        sent.inFlight = false
+        claim = undefined
 
         const anchor = await anchorFor(target, delivered, sentAt)
         const cursor = anchor ?? sentAt
         const queued = anchor === undefined
         if (queued) pendingDelivery.set(target.sessionId, { text: delivered, sentAt })
         else pendingDelivery.delete(target.sessionId)
-        claim.entry.cursor = cursor
-        claim.entry.inFlight = false
-        claim = undefined
+        sent.cursor = cursor
         logCall('send_message.result', { session: label, cursor, anchored: anchor !== undefined, queued })
 
         return text(
@@ -997,6 +1023,7 @@ export function createServer(): McpServer {
           progressReporter(extra as HandlerExtra, server),
           { returnOnStep: true },
         )
+        if (progress.done) sendFinished(target.sessionId, from)
         logCall('get_reply.result', { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
         return text(renderProgress(label, progress) + damaged)
       } catch (err) {
@@ -1072,19 +1099,23 @@ export function createServer(): McpServer {
           logCall('ask.result', { session: label, status: result.status })
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
+        // Delivered: from here on the claim stands, whatever happens while anchoring.
+        const sent = claim.entry
+        sent.cursor = sentAt
+        sent.inFlight = false
+        claim = undefined
 
         const anchored = await anchorFor(target, delivered, sentAt)
         if (anchored === undefined) pendingDelivery.set(target.sessionId, { text: message, sentAt })
         else pendingDelivery.delete(target.sessionId)
         const since = anchored ?? sentAt
-        claim.entry.cursor = since
-        claim.entry.inFlight = false
-        claim = undefined
+        sent.cursor = since
         // Use what is left of the call ceiling. Anything that finishes inside it
         // needs no polling at all, which is the only path that cannot be
         // abandoned halfway.
         const budget = withinCeiling(budgetFor(timeout_seconds, ASK_FLOOR_SECONDS) * 1000, startedAt)
         const progress = await collectSince(target, since, budget, progressReporter(extra as HandlerExtra, server))
+        if (progress.done) sendFinished(target.sessionId, since)
         logCall('ask.result', { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
         return text(renderProgress(label, progress))
       } catch (err) {

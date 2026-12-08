@@ -5,7 +5,8 @@
 //     and nothing tells the client to chain calls or hold its turn open;
 //   - ask and send_message refuse a new send, whatever its wording, while the
 //     relay's previous send is unfinished, and log the refusal;
-//   - interrupt=true and a send after the session finished still go through.
+//   - interrupt=true and a send after the session finished still go through,
+//     including after a send that was queued when it went out.
 //
 //   npm run build && node scripts/check-relay.mjs
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -50,8 +51,10 @@ const say = (text, tools = []) =>
   })
 
 // The fake inbox: record every user frame and land it in the transcript the
-// way the CLI does, so the relay can anchor on it.
+// way the CLI does, so the relay can anchor on it. With `holdNext` set, the
+// next frame stays out of the transcript, as if queued behind earlier work.
 const delivered = []
+let holdNext = false
 const inbox = net.createServer(socket => {
   let buffer = ''
   socket.setEncoding('utf8')
@@ -61,6 +64,10 @@ const inbox = net.createServer(socket => {
       const frame = JSON.parse(line)
       if (frame.type !== 'user') continue
       delivered.push(frame)
+      if (holdNext) {
+        holdNext = false
+        continue
+      }
       append({ type: 'user', origin: { kind: 'peer' }, message: { role: 'user', content: frame.message.content } })
     }
     socket.end()
@@ -133,11 +140,29 @@ try {
 
   say('Found three businesses. All done.')
   setStatus('idle')
-  const done = await call('get_reply', { since: cursorOf(step.text), wait_seconds: 15 })
+  const done = await call('get_reply', { since: cursorOf(stop.text), wait_seconds: 15 })
   check(/state=finished/.test(done.text), 'get_reply reports the finish', done.text)
 
   const next = await call('send_message', { message: 'Now draft an email to the first one.', ...quiet })
   check(delivered.length === 3 && /state=sent/.test(next.text), 'a new instruction after the finish goes through', next.text)
+
+  const soon = await call('ask', { message: 'And the second one?', ...quiet })
+  check(delivered.length === 3 && /^SPEAK: /m.test(soon.text), 'a send right after another, while the session still reads idle, is refused', soon.text)
+
+  say('Drafted it.')
+  const drafted = await call('get_reply', { since: cursorOf(next.text), wait_seconds: 15 })
+  check(/state=finished/.test(drafted.text), 'get_reply reports that one finished too', drafted.text)
+
+  // A prompt queued behind earlier work, which then runs and finishes without
+  // another check: the next request must not be refused.
+  setStatus('busy')
+  holdNext = true
+  const queued = await call('send_message', { message: 'Then file the notes.', ...quiet })
+  check(delivered.length === 4 && /state=queued/.test(queued.text), 'a send to a busy session is queued', queued.text)
+  setStatus('idle')
+  await sleep(12_500)
+  const after = await call('send_message', { message: 'Now book a call with them.', ...quiet })
+  check(delivered.length === 5 && /state=sent/.test(after.text), 'once the queued prompt is done and the session idle, a new send goes through', after.text)
 } finally {
   await client.close()
   inbox.close()
