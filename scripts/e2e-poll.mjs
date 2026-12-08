@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Exercises the incremental flow a remote client actually uses:
-// send_message -> get_reply loop until finished.
+// send_message, then get_reply checks until finished.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { fileURLToPath } from 'node:url'

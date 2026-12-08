@@ -158,9 +158,10 @@ usable for the voice case, and both are worth checking before you invest time:
 1. **Does its voice mode reach custom MCP connectors?** Several assistants expose connectors in
    text chat but not in voice, which makes them useless in a car no matter how the server is set
    up. Test in voice early.
-2. **Does it keep polling?** A single request cannot outlive the client's deadline, so the client
-   has to call `get_reply` repeatedly. One that stops after the first `state=working` will never
-   see an answer to anything that takes more than a minute.
+2. **Does it check again?** A single request cannot outlive the client's deadline, so after a
+   `state=working` result the client has to make one more `get_reply` call, and again after
+   that one. A client that stops after the first `state=working` will never see an answer to
+   anything that takes more than a minute.
 
 If your client fails the first test, the [`/voice` endpoints](#voice-endpoints-siri-shortcuts)
 below sidestep MCP entirely.
@@ -202,10 +203,10 @@ HTTP mode binds `127.0.0.1:8787/mcp` by default and refuses to start without
 | `session_status` | State of one session |
 | `read_transcript` | Recent turns, including work done from a phone |
 | `send_message` | Queue a prompt, return a cursor immediately |
-| `get_reply` | Poll for output since a cursor; says whether the session finished |
+| `get_reply` | One check: waits for the next step, question or finish since a cursor, then says what to do next |
 | `ask` | Send and wait in one call, for short questions |
 | `set_preferences` | Set periodic updates on/off, interval, and confirm-before-action |
-| `set_delay` | Shortcut for the update interval alone (5–55s) |
+| `set_delay` | Shortcut for the update interval alone (5–15s) |
 | `rename_session` | Change a session's display name |
 
 Sessions are addressed by the name you gave them, the registry name, the session id (or a unique
@@ -229,9 +230,25 @@ get_reply     -> [session=my-session state=working  ... cursor="…31.919Z"]   #
 get_reply     -> [session=my-session state=finished ... cursor="…35.729Z"]   # answer
 ```
 
-Every result leads with a machine-readable state line, so the decision to poll
-again never depends on reading prose. `state=working` means call `get_reply`
-again with the returned cursor; `state=finished` means stop.
+Every result leads with a machine-readable state line, so the decision to check
+again never depends on reading prose. `state=working` means make one more
+`get_reply` call with the returned cursor, and nothing else in that turn;
+`state=finished` means stop.
+
+Each `get_reply` returns as soon as there is something new: a step, a question,
+or the finish. A step comes back with one `SPEAK` line to say out loud. When the
+wait (at most about 15s) passes with nothing new, the result has no `SPEAK` line
+and the client says nothing. A voice client that moves a slow call to the
+background is fine: the user can talk meanwhile, and the returning call gives
+the client its next turn. Nothing tells the client to hold its turn open or to
+ask the user whether to keep waiting.
+
+While a request the relay sent is unfinished, `ask` and `send_message` refuse a
+new send, however it is worded, and point at `get_reply` instead. Voice clients
+re-send reworded copies of a question after a `state=working` return, and every
+copy would queue another turn. Refusals are logged as `ask.refused` or
+`send_message.refused`. Once the session finishes, the next send goes through;
+`send_message` with `interrupt: true` always does.
 
 A third state matters more than it looks: `state=needs_answer`. A session that
 ends its turn by asking the user something goes idle exactly like one that
@@ -280,11 +297,11 @@ How a driven session keeps the user in the loop is set per conversation, ideally
 by asking at the start (the server instructions prompt the client to onboard):
 
 - **Periodic updates.** When on, a still-working `get_reply` tells the client to
-  keep polling on its own and give one short update every interval, until the
-  session finishes — no nudging. When off, it reports once and stops until asked.
-- **Interval.** How often those updates come — `set_delay` (seconds, 5–55) or
-  `set_preferences(interval_seconds:)`. A ceiling: a call returns as soon as the
-  session settles.
+  say its one line and make one more check, so the user hears each step without
+  saying "check". When off, it reports once and stops until asked.
+- **Interval.** The longest one check waits when nothing new happens:
+  `set_delay` (seconds, 5-15) or `set_preferences(interval_seconds:)`. A ceiling:
+  a check returns as soon as there is something new.
 - **Confirm before acting** (`confirm_before_action`, or per-call `confirm`).
   When on, before a new request the session restates what it understood and lays
   out its plan as output — a result to hear, not a form — then ends its turn.
@@ -303,7 +320,7 @@ reply. These endpoints exist for that: plain text in, plain text out, short
 enough to be read aloud.
 
 ```
-GET|POST /voice/ask?session=<name>&message=<text>&wait=20
+GET|POST /voice/ask?session=<name>&message=<text>&wait=15
 GET      /voice/reply?session=<name>&wait=15
 ```
 
@@ -341,11 +358,12 @@ Two constraints shape this:
 - MCP clients abort a request after 60s (`DEFAULT_REQUEST_TIMEOUT_MSEC`), and
   `resetTimeoutOnProgress` defaults to **false**, so progress notifications do
   not extend that deadline unless the client opts in. Every call here therefore
-  stays under 45s and returns a cursor; progress complements short calls rather
+  stays under about 17s (the Claude app voice mode fails tool calls past ~30s) and
+  returns a cursor; progress complements short calls rather
   than replacing them.
-- MCP has no way to push into a conversation between calls. Continuous
-  narration comes from the client looping on `get_reply`, which is why the
-  instructions insist on it.
+- MCP has no way to push into a conversation between calls. Updates come from
+  the client making one more `get_reply` after each result; each call returns
+  when there is something new, so the client never needs to hold its turn open.
 
 ### Relay discipline
 
@@ -433,7 +451,7 @@ that ends in `.sock`, so the receipt listener binds inside the shared `cc-socks`
 node scripts/probe.mjs             # discovery + auth-key derivation, sends nothing
 node scripts/e2e.mjs <session>     # drives a session over a real MCP stdio client
 node scripts/e2e-http.mjs          # Streamable HTTP: auth rejection, bearer, secret path
-node scripts/e2e-poll.mjs <session> [prompt]   # send_message + get_reply loop
+node scripts/e2e-poll.mjs <session> [prompt]   # send_message, then get_reply checks
 ```
 
 Note when spawning a test session from inside another Claude Code session: unset

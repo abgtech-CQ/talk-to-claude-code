@@ -58,7 +58,7 @@ export async function voiceAsk(session: string, message: string, waitSeconds: nu
   }
 
   cursors.set(target.sessionId, sentAt)
-  const progress = await collectSince(target, sentAt, Math.max(5, Math.min(waitSeconds, 40)) * 1000)
+  const progress = await collectSince(target, sentAt, Math.max(5, Math.min(waitSeconds, 15)) * 1000)
   cursors.set(target.sessionId, progress.cursor)
 
   if (progress.done) {
@@ -80,7 +80,7 @@ export async function voiceReply(session: string, since: string | undefined, wai
   const target = await resolveSession(session)
   const from = since ?? cursors.get(target.sessionId) ?? new Date().toISOString()
 
-  const progress = await collectSince(target, from, Math.max(5, Math.min(waitSeconds, 40)) * 1000)
+  const progress = await collectSince(target, from, Math.max(5, Math.min(waitSeconds, 15)) * 1000)
   cursors.set(target.sessionId, progress.cursor)
 
   if (progress.status === 'waiting') {
