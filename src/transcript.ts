@@ -179,25 +179,32 @@ export async function readTurns(sessionId: string, options: ReadOptions = {}): P
   return turns.slice(-limit)
 }
 
+/** The part of a delivered prompt that identifies it in the transcript. */
+export function deliveryNeedle(body: string): string {
+  return body.trim().slice(0, 120)
+}
+
 /**
- * Find when a prompt we delivered actually landed in the session.
+ * Every moment a prompt we delivered landed in the session, oldest first.
  *
  * Anchoring on wall-clock is wrong when the target is mid-task: a queued peer
  * message waits its turn, so everything the session emits meanwhile belongs to
  * the *previous* prompt and would be reported as if it were the answer.
  * Matching the delivered message gives an exact anchor instead.
  *
- * Only an entry at or after `sentAt` counts: the same text sent earlier landed
- * earlier, and anchoring on that copy would report the earlier answer.
+ * Only entries at or after `sentAt` count: the same text sent earlier landed
+ * earlier. Several can match when the same text was sent more than once; the
+ * caller decides which one is its own.
  */
-export async function findDeliveredAt(sessionId: string, body: string, sentAt: string): Promise<string | undefined> {
+export async function findDeliveries(sessionId: string, body: string, sentAt: string): Promise<string[]> {
   const file = await findTranscript(sessionId)
-  if (!file) return undefined
+  if (!file) return []
 
-  const needle = body.trim().slice(0, 120)
-  if (!needle) return undefined
+  const needle = deliveryNeedle(body)
+  if (!needle) return []
   const raw = await tailBytes(file, 2_000_000)
 
+  const found: string[] = []
   for (const line of raw.split('\n').reverse()) {
     if (!line.includes('"peer"')) continue
     let entry: TranscriptEntry & { origin?: { kind?: string } }
@@ -207,13 +214,13 @@ export async function findDeliveredAt(sessionId: string, body: string, sentAt: s
       continue
     }
     if (entry.type !== 'user' || entry.origin?.kind !== 'peer') continue
-    const content = entry.message?.content
-    const text = typeof content === 'string' ? content : JSON.stringify(content ?? '')
     if (!entry.timestamp) continue
     if (entry.timestamp < sentAt) break
-    if (text.includes(needle)) return entry.timestamp
+    const content = entry.message?.content
+    const text = typeof content === 'string' ? content : JSON.stringify(content ?? '')
+    if (text.includes(needle)) found.push(entry.timestamp)
   }
-  return undefined
+  return found.reverse()
 }
 
 /**

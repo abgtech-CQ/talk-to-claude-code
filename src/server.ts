@@ -5,7 +5,8 @@ import { assertWritable, isReadOnly } from './policy.js'
 import { listSessions, resolveSession, type LiveSession } from './registry.js'
 import {
   asksForInput,
-  findDeliveredAt,
+  deliveryNeedle,
+  findDeliveries,
   formatQuestions,
   formatTurns,
   readPendingQuestions,
@@ -63,60 +64,106 @@ async function refresh(session: LiveSession): Promise<LiveSession> {
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /**
+ * A prompt the relay sent. Its sentAt is unique in this process (see
+ * nextSentAt), so it is both the prompt's key and the first cursor handed out.
+ */
+interface SentPrompt {
+  text: string
+  sentAt: string
+}
+
+let lastSentMs = 0
+
+/** A send time no other send in this process shares, so it can key the prompt. */
+function nextSentAt(): string {
+  lastSentMs = Math.max(Date.now(), lastSentMs + 1)
+  return new Date(lastSentMs).toISOString()
+}
+
+/**
+ * Prompts delivered to a busy session, still waiting their turn in its queue,
+ * per session and keyed by sentAt.
+ *
+ * Until the session dequeues one, everything it emits belongs to earlier work.
+ * Reporting those turns as the answer is the mis-attribution this guards
+ * against: get_reply re-checks the prompt its cursor names on every poll and
+ * only starts reading from the moment that prompt was actually picked up.
+ * Several sends can wait in one queue at once, so each keeps its own entry.
+ */
+const pendingDelivery = new Map<string, Map<string, SentPrompt>>()
+
+/**
+ * Transcript entries already matched to a send, per session, with when they
+ * were matched. One entry answers one send, so two sends of the same text
+ * never anchor on the same delivery.
+ */
+const claimedDeliveries = new Map<string, Map<string, number>>()
+
+/** Bookkeeping older than this is dropped: no client still checks on it. */
+const PENDING_TTL_MS = 60 * 60_000
+
+function addPending(sessionId: string, prompt: SentPrompt): void {
+  const queue = pendingDelivery.get(sessionId) ?? new Map<string, SentPrompt>()
+  for (const [key, entry] of queue) {
+    if (Date.now() - Date.parse(entry.sentAt) > PENDING_TTL_MS) queue.delete(key)
+  }
+  queue.set(prompt.sentAt, prompt)
+  pendingDelivery.set(sessionId, queue)
+}
+
+function removePending(sessionId: string, prompt: SentPrompt): void {
+  const queue = pendingDelivery.get(sessionId)
+  if (!queue) return
+  queue.delete(prompt.sentAt)
+  if (queue.size === 0) pendingDelivery.delete(sessionId)
+}
+
+/**
+ * When the session picked `prompt` up, if it has.
+ *
+ * The session takes its queue in order, so earlier sends of the same text that
+ * are still queued take the earlier matching transcript entries first, and an
+ * entry already matched to another send is never reused. The match found is
+ * claimed for this prompt.
+ */
+async function deliveredAt(sessionId: string, prompt: SentPrompt): Promise<string | undefined> {
+  const needle = deliveryNeedle(prompt.text)
+  const group = [...(pendingDelivery.get(sessionId)?.values() ?? [])]
+    .filter(other => other !== prompt && other.sentAt < prompt.sentAt && deliveryNeedle(other.text) === needle)
+    .concat(prompt)
+    .sort((x, y) => (x.sentAt < y.sentAt ? -1 : 1))
+  const claimed = claimedDeliveries.get(sessionId) ?? new Map<string, number>()
+  let free = (await findDeliveries(sessionId, prompt.text, group[0]!.sentAt)).filter(at => !claimed.has(at))
+  let at: string | undefined
+  for (const sent of group) {
+    const i = free.findIndex(t => t >= sent.sentAt)
+    if (i < 0) return undefined
+    at = free[i]
+    free = free.slice(i + 1)
+  }
+  if (!at) return undefined
+  for (const [key, when] of claimed) if (Date.now() - when > PENDING_TTL_MS) claimed.delete(key)
+  claimed.set(at, Date.now())
+  claimedDeliveries.set(sessionId, claimed)
+  return at
+}
+
+/**
  * Anchor replies on the moment the session actually dequeued our prompt, not
- * on when we sent it — otherwise output from whatever it was already doing gets
+ * on when we sent it: otherwise output from whatever it was already doing gets
  * reported as the answer.
  *
  * A queued message only reaches the transcript when the session picks it up, so
  * this is opportunistic: it resolves at once against an idle session and gives
  * up quickly against a busy one rather than burning the caller's time budget.
  */
-async function anchorFor(session: LiveSession, message: string, sentAt: string): Promise<string | undefined> {
+async function anchorFor(session: LiveSession, prompt: SentPrompt): Promise<string | undefined> {
   for (let i = 0; i < 8; i++) {
-    const at = await findDeliveredAt(session.sessionId, message, sentAt)
+    const at = await deliveredAt(session.sessionId, prompt)
     if (at) return at
     await sleep(375)
   }
   return undefined
-}
-
-/**
- * Prompts delivered to a busy session, still waiting their turn in its queue.
- *
- * Until the session dequeues one, everything it emits belongs to earlier work.
- * Reporting those turns as the answer is the mis-attribution this guards
- * against: get_reply re-checks this on every poll and only starts reading from
- * the moment our prompt was actually picked up.
- *
- * Several sends can wait in one session's queue at once, so each is kept under
- * every cursor the relay handed out for it while it was queued, per session,
- * and get_reply looks up the one its cursor names.
- */
-interface PendingPrompt {
-  text: string
-  sentAt: string
-}
-const pendingDelivery = new Map<string, Map<string, PendingPrompt>>()
-
-/** Entries older than this are dropped: no client still checks on them. */
-const PENDING_TTL_MS = 60 * 60_000
-
-/** Record `prompt` as still queued, reachable from `cursor`. */
-function addPending(sessionId: string, cursor: string, prompt: PendingPrompt): void {
-  const queue = pendingDelivery.get(sessionId) ?? new Map<string, PendingPrompt>()
-  for (const [key, entry] of queue) {
-    if (Date.now() - Date.parse(entry.sentAt) > PENDING_TTL_MS) queue.delete(key)
-  }
-  queue.set(cursor, prompt)
-  pendingDelivery.set(sessionId, queue)
-}
-
-/** The prompt left the queue: drop it under every cursor, leaving other sends alone. */
-function removePending(sessionId: string, prompt: PendingPrompt): void {
-  const queue = pendingDelivery.get(sessionId)
-  if (!queue) return
-  for (const [key, entry] of queue) if (entry === prompt) queue.delete(key)
-  if (queue.size === 0) pendingDelivery.delete(sessionId)
 }
 
 /** How long after a prompt a still-silent session counts as starting up, not finished. */
@@ -804,7 +851,7 @@ export function createServer(): McpServer {
 
         const label = target.label
 
-        const sentAt = new Date().toISOString()
+        const sentAt = nextSentAt()
         const doConfirm = confirm !== false && runtime.confirmPlan
         const delivered =
           message +
@@ -821,10 +868,11 @@ export function createServer(): McpServer {
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
 
-        const anchor = await anchorFor(target, delivered, sentAt)
+        const prompt: SentPrompt = { text: delivered, sentAt }
+        const anchor = await anchorFor(target, prompt)
         const cursor = anchor ?? sentAt
         const queued = anchor === undefined
-        if (queued) addPending(target.sessionId, cursor, { text: delivered, sentAt })
+        if (queued) addPending(target.sessionId, prompt)
         logCall('send_message.result', { session: label, cursor, anchored: anchor !== undefined, queued })
 
         return text(
@@ -842,6 +890,94 @@ export function createServer(): McpServer {
       }
     },
   )
+
+  /**
+   * One check on a session since a cursor: the shared core of get_reply, and of
+   * ask when its prompt is still queued. If the cursor names a queued prompt,
+   * report it as queued until the session picks it up, then read from there.
+   */
+  async function checkOnce(
+    tool: string,
+    target: LiveSession,
+    since: string | undefined,
+    waitSeconds: number | undefined,
+    startedAt: number,
+    extra: HandlerExtra | undefined,
+  ): Promise<ReturnType<typeof text>> {
+    const label = target.label
+
+    // Cursors come back through the client and come back mangled — one
+    // arrived as "20: minute:39.795Z". An unparseable cursor would be
+    // compared as a plain string against timestamps, silently selecting the
+    // wrong turns, so it is discarded rather than trusted.
+    const usable = since !== undefined && !Number.isNaN(Date.parse(since))
+    let from = usable ? since! : new Date().toISOString()
+
+    // If the last prompt was still queued, everything before the session
+    // picked it up belongs to the previous request. Re-check delivery here
+    // and move the cursor forward rather than reporting the wrong answer.
+    const pollBudgetMs = budgetFor(waitSeconds ?? runtime.delaySeconds ?? NARRATION_WAIT_SECONDS, MIN_WAIT_SECONDS) * 1000
+    const pending = usable ? pendingDelivery.get(target.sessionId)?.get(since!) : undefined
+    if (pending) {
+      const at = await deliveredAt(target.sessionId, pending)
+      if (at) {
+        removePending(target.sessionId, pending)
+        if (at > from) from = at
+      } else {
+        const status = (await refresh(target)).status ?? 'unknown'
+        if (status !== 'idle') {
+          const waited = Math.max(0, Math.round((Date.now() - Date.parse(pending.sentAt)) / 1000))
+
+          // Blocked on a form, with our message stuck behind it: this never
+          // clears on its own, and saying "still queued" invites a poll
+          // loop that spins until someone gives up.
+          const questions = await readPendingQuestions(target.sessionId)
+          if (status === 'waiting' || questions.length > 0) {
+            logCall(`${tool}.result`, { session: label, state: 'blocked', waited })
+            return text(
+              `[session=${label} state=blocked status=${status} elapsed=${waited}s cursor="${from}"]\n` +
+                `SPEAK: ${label} is stuck on a question and cannot take your message until it is answered ` +
+                'in the Claude app or at the terminal.\n' +
+                'STOP POLLING until the user says they have answered. Read the question below out loud. ' +
+                'If they would rather drop the question than answer it, send their instruction with ' +
+                'interrupt=true: that dismisses the prompt and lets the session move on. It does not ' +
+                'answer it — the session treats a dismissed prompt as declined.' +
+                (questions.length > 0 ? `\n\n${formatQuestions(questions)}` : ''),
+            )
+          }
+
+          // Otherwise it is genuinely working through earlier work. Hold for
+          // the poll budget instead of returning at once, or the client
+          // hammers this branch several times a second.
+          await sleep(withinCeiling(pollBudgetMs, startedAt))
+          logCall(`${tool}.result`, { session: label, state: 'queued', waited })
+          return text(
+            `[session=${label} state=queued status=${status} elapsed=${waited}s cursor="${from}"]\n` +
+              `SPEAK: ${label} is finishing something else first; your request is next in line.\n` +
+              NEXT_CHECK_DIRECTIVE(from, true),
+          )
+        }
+        // Idle without a trace of it: the message was consumed some other
+        // way, or dropped. Stop withholding output on its account.
+        removePending(target.sessionId, pending)
+      }
+    }
+
+    const damaged =
+      since !== undefined && !usable
+        ? `\n(The cursor "${brief(since, 40)}" was unreadable and has been ignored — reading from now on. ` +
+          'Use the cursor exactly as returned.)'
+        : ''
+    const progress = await collectSince(
+      target,
+      from,
+      withinCeiling(pollBudgetMs, startedAt),
+      progressReporter(extra, server),
+      { returnOnStep: true },
+    )
+    logCall(`${tool}.result`, { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
+    return text(renderProgress(label, progress) + damaged)
+  }
 
   server.registerTool(
     'get_reply',
@@ -879,79 +1015,7 @@ export function createServer(): McpServer {
       logCall('get_reply', { session, since, wait_seconds, progress: wantsProgress(extra as HandlerExtra) })
       try {
         const target = await resolveSession(session)
-        const label = target.label
-
-        // Cursors come back through the client and come back mangled — one
-        // arrived as "20: minute:39.795Z". An unparseable cursor would be
-        // compared as a plain string against timestamps, silently selecting the
-        // wrong turns, so it is discarded rather than trusted.
-        const usable = since !== undefined && !Number.isNaN(Date.parse(since))
-        let from = usable ? since! : new Date().toISOString()
-
-        // If the last prompt was still queued, everything before the session
-        // picked it up belongs to the previous request. Re-check delivery here
-        // and move the cursor forward rather than reporting the wrong answer.
-        const pollBudgetMs = budgetFor(wait_seconds ?? runtime.delaySeconds ?? NARRATION_WAIT_SECONDS, MIN_WAIT_SECONDS) * 1000
-        const pending = usable ? pendingDelivery.get(target.sessionId)?.get(since!) : undefined
-        if (pending) {
-          const at = await findDeliveredAt(target.sessionId, pending.text, pending.sentAt)
-          if (at) {
-            removePending(target.sessionId, pending)
-            if (at > from) from = at
-          } else {
-            const status = (await refresh(target)).status ?? 'unknown'
-            if (status !== 'idle') {
-              const waited = Math.max(0, Math.round((Date.now() - Date.parse(pending.sentAt)) / 1000))
-
-              // Blocked on a form, with our message stuck behind it: this never
-              // clears on its own, and saying "still queued" invites a poll
-              // loop that spins until someone gives up.
-              const questions = await readPendingQuestions(target.sessionId)
-              if (status === 'waiting' || questions.length > 0) {
-                logCall('get_reply.result', { session: label, state: 'blocked', waited })
-                return text(
-                  `[session=${label} state=blocked status=${status} elapsed=${waited}s cursor="${from}"]\n` +
-                    `SPEAK: ${label} is stuck on a question and cannot take your message until it is answered ` +
-                    'in the Claude app or at the terminal.\n' +
-                    'STOP POLLING until the user says they have answered. Read the question below out loud. ' +
-                    'If they would rather drop the question than answer it, send their instruction with ' +
-                    'interrupt=true: that dismisses the prompt and lets the session move on. It does not ' +
-                    'answer it — the session treats a dismissed prompt as declined.' +
-                    (questions.length > 0 ? `\n\n${formatQuestions(questions)}` : ''),
-                )
-              }
-
-              // Otherwise it is genuinely working through earlier work. Hold for
-              // the poll budget instead of returning at once, or the client
-              // hammers this branch several times a second.
-              await sleep(withinCeiling(pollBudgetMs, startedAt))
-              logCall('get_reply.result', { session: label, state: 'queued', waited })
-              return text(
-                `[session=${label} state=queued status=${status} elapsed=${waited}s cursor="${from}"]\n` +
-                  `SPEAK: ${label} is finishing something else first; your request is next in line.\n` +
-                  NEXT_CHECK_DIRECTIVE(from, true),
-              )
-            }
-            // Idle without a trace of it: the message was consumed some other
-            // way, or dropped. Stop withholding output on its account.
-            removePending(target.sessionId, pending)
-          }
-        }
-
-        const damaged =
-          since !== undefined && !usable
-            ? `\n(The cursor "${brief(since, 40)}" was unreadable and has been ignored — reading from now on. ` +
-              'Use the cursor exactly as returned.)'
-            : ''
-        const progress = await collectSince(
-          target,
-          from,
-          withinCeiling(pollBudgetMs, startedAt),
-          progressReporter(extra as HandlerExtra, server),
-          { returnOnStep: true },
-        )
-        logCall('get_reply.result', { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
-        return text(renderProgress(label, progress) + damaged)
+        return await checkOnce('get_reply', target, since, wait_seconds, startedAt, extra as HandlerExtra)
       } catch (err) {
         return failure(err)
       }
@@ -1006,7 +1070,7 @@ export function createServer(): McpServer {
         const target = await resolveSession(session)
         assertWritable(target)
 
-        const sentAt = new Date().toISOString()
+        const sentAt = nextSentAt()
         const doConfirm = confirm !== false && runtime.confirmPlan
         const delivered =
           message +
@@ -1020,17 +1084,20 @@ export function createServer(): McpServer {
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
 
-        const anchored = await anchorFor(target, delivered, sentAt)
-        const queuedPrompt = anchored === undefined ? { text: message, sentAt } : undefined
-        if (queuedPrompt) addPending(target.sessionId, sentAt, queuedPrompt)
-        const since = anchored ?? sentAt
+        const prompt: SentPrompt = { text: delivered, sentAt }
+        const anchored = await anchorFor(target, prompt)
+        if (anchored === undefined) {
+          // Queued behind earlier work: what the session says now is not this
+          // answer, so check it the way get_reply does, from this prompt's cursor.
+          addPending(target.sessionId, prompt)
+          return await checkOnce('ask', target, sentAt, timeout_seconds, startedAt, extra as HandlerExtra)
+        }
+        const since = anchored
         // Use what is left of the call ceiling. Anything that finishes inside it
         // needs no polling at all, which is the only path that cannot be
         // abandoned halfway.
         const budget = withinCeiling(budgetFor(timeout_seconds, ASK_FLOOR_SECONDS) * 1000, startedAt)
         const progress = await collectSince(target, since, budget, progressReporter(extra as HandlerExtra, server))
-        // Still queued: the cursor handed back must lead get_reply to this prompt too.
-        if (queuedPrompt && !progress.done) addPending(target.sessionId, progress.cursor, queuedPrompt)
         logCall('ask.result', { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
         return text(renderProgress(label, progress))
       } catch (err) {

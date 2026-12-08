@@ -175,11 +175,49 @@ try {
 
   // The first queued prompt is picked up and starts work; the second still waits.
   pickUp()
+  await sleep(20) // a turn in the same millisecond as the pickup would read as part of it
   say('Filing the notes now.', ['Write'])
   const firstQueued = await call('get_reply', { since: cursorOf(queued.text), wait_seconds: 5 })
   check(/state=working/.test(firstQueued.text) && /Write/.test(firstQueued.text), 'get_reply on the first cursor reports the first prompt, not "queued"', firstQueued.text)
   const second = await call('get_reply', { since: cursorOf(queued2.text), wait_seconds: 5 })
   check(/state=queued/.test(second.text), 'get_reply on the second cursor still reports it queued', second.text)
+
+  // Two queued copies of the same text: each is matched to its own delivery.
+  const same1 = await call('send_message', { message: 'Run the report.', ...quiet })
+  const same2 = await call('send_message', { message: 'Run the report.', ...quiet })
+  check(/state=queued/.test(same1.text) && /state=queued/.test(same2.text), 'two identical sends both queue', `${same1.text}\n${same2.text}`)
+  pickUp() // the second send above
+  pickUp() // the first copy
+  await sleep(20) // a turn in the same millisecond as the pickup would read as part of it
+  say('Running the report.', ['Bash'])
+  const copy1 = await call('get_reply', { since: cursorOf(same1.text), wait_seconds: 5 })
+  check(/state=working/.test(copy1.text) && /Bash/.test(copy1.text), 'the first copy reports its own work', copy1.text)
+  const copy2 = await call('get_reply', { since: cursorOf(same2.text), wait_seconds: 5 })
+  check(/state=queued/.test(copy2.text), 'the second copy is not taken for the first copy\'s delivery', copy2.text)
+
+  // Two asks queued behind busy work each get their own cursor and stay apart.
+  const askA = await call('ask', { message: 'How is part A going?', timeout_seconds: 5, ...quiet })
+  const askB = await call('ask', { message: 'How is part B going?', timeout_seconds: 5, ...quiet })
+  check(
+    /state=queued/.test(askA.text) && /state=queued/.test(askB.text) && cursorOf(askA.text) !== cursorOf(askB.text),
+    'two queued asks report queued, each with its own cursor',
+    `${askA.text}\n${askB.text}`,
+  )
+  pickUp() // the second copy
+  pickUp() // ask A
+  await sleep(20) // a turn in the same millisecond as the pickup would read as part of it
+  say('Part A is done.', ['Read'])
+  const partA = await call('get_reply', { since: cursorOf(askA.text), wait_seconds: 5 })
+  check(/state=working/.test(partA.text) && /Read/.test(partA.text), 'get_reply on the first ask reports its work', partA.text)
+  const partB = await call('get_reply', { since: cursorOf(askB.text), wait_seconds: 5 })
+  check(/state=queued/.test(partB.text), 'get_reply on the second ask still reports it queued', partB.text)
+
+  // Sends in the same moment still get distinct cursors.
+  const [c1, c2] = await Promise.all([
+    call('send_message', { message: 'Check item one.', ...quiet }),
+    call('send_message', { message: 'Check item two.', ...quiet }),
+  ])
+  check(cursorOf(c1.text) !== cursorOf(c2.text), 'simultaneous sends get distinct cursors', `${c1.text}\n${c2.text}`)
   hold = false
 } finally {
   await client.close()
