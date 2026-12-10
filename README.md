@@ -405,16 +405,17 @@ projects match by title or folder name, threads by title, and ids work too.
   without one.
 - `t3_thread_start` starts a thread with the user's message and returns at once. With `worktree`
   set (a base branch, tag or commit), the first call starts nothing: it returns a one-time code
-  and a question for the user. Only a second call with that code and the same arguments starts
-  the thread, so one misheard sentence cannot create a worktree. Codes last five minutes and work
-  once.
+  and a question for the user. Only a second call with that code and identical arguments starts
+  the thread, so a worktree start always takes a separate confirming call. This is a prompt-level
+  step, not proof the user said yes: the model asks the question, but nothing stops it sending the
+  code back on its own. Codes last five minutes and work once.
 - `t3_thread_send` sends to a thread. A busy thread takes it as its next turn.
 - `t3_thread_show` returns the thread's status and the first line of its latest reply as the
   SPEAK line, with recent messages below it for the client.
 
 Reads (names, lists, show) come from T3's state database, opened read-only, and answer in well
 under a second. Writes (start, send) go through the T3 CLI, which talks to the running T3 server.
-The CLI takes anywhere from 2 to 30 seconds depending on load, so a write that is still running
+The CLI was measured at 13 to 32 seconds per call under load, so a write that is still running
 at the call's ceiling is left to finish rather than cut off: the call returns `state=pending`,
 and the outcome is logged as `t3_thread_start.late` or `t3_thread_send.late`. The message always
 travels on the CLI's stdin, never on a command line. `CLAUDE_REMOTE_MCP_READONLY=1` refuses start

@@ -44,7 +44,8 @@ if (group === 'thread' && verb === 'list') {
     { threadId: 'thr-child', title: 'A delegate', status: 'running', settled: false, parentThreadId: 'thr-a1' },
   ]))
 } else if (group === 'thread' && verb === 'start') {
-  console.log(JSON.stringify({ threadId: 'thr-new' }))
+  if (process.env.T3_FAKE_START_PLAIN) console.log('Started a thread.')
+  else console.log(JSON.stringify({ threadId: 'thr-new' }))
 } else if (group === 'thread' && verb === 'send') {
   if (args.includes('missing:thread')) { console.log('Thread missing:thread was not found.'); process.exit(1) }
   console.log(JSON.stringify({ ok: true }))
@@ -86,8 +87,8 @@ if (process.platform === 'win32') {
       payload_json text);
   `)
   const project = db.prepare('insert into projection_projects values (?, ?, ?, null, null)')
-  project.run('11111111-1111-4111-8111-111111111111', 'Alpha App', 'C:\\git\\alpha-app')
-  project.run('22222222-2222-4222-8222-222222222222', 'Beta Site', 'C:\\git\\beta')
+  project.run('11111111-1111-4111-8111-111111111111', 'Alpha App', path.join(dir, 'git', 'alpha-app'))
+  project.run('22222222-2222-4222-8222-222222222222', 'Beta Site', path.join(dir, 'git', 'beta'))
   const thread = db.prepare('insert into orchestration_v2_projection_threads values (?, ?, ?, ?, null, null, ?)')
   const top = JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: null })
   thread.run('thr-a1', '11111111-1111-4111-8111-111111111111', 'Fix login bug', '2026-12-10T10:00:03Z', top)
@@ -177,6 +178,29 @@ try {
     JSON.stringify(startCall?.args),
   )
 
+  // A title ending in a backslash cannot escape its closing quote.
+  await call('t3_thread_start', { project: 'Alpha App', message: 'x', title: 'Notes\\' })
+  const slashCall = lastCli()
+  check(
+    slashCall?.args.includes('Notes') && slashCall?.args.at(-1) === '-' && slashCall?.args.at(-2) === '11111111-1111-4111-8111-111111111111',
+    'a title ending in a backslash loses it and stays one argument',
+    JSON.stringify(slashCall?.args),
+  )
+
+  // Start output with no id: no guessed id is reported.
+  process.env.T3_FAKE_START_PLAIN = '1'
+  const plain = await call('t3_thread_start', { project: 'Alpha App', message: 'x', title: 'Plain start' })
+  delete process.env.T3_FAKE_START_PLAIN
+  check(
+    /\[t3 state=started\]/.test(plain.text) && !/Started a thread/.test(plain.text) && /t3_thread_list/.test(plain.text),
+    'start output with no id reports started without an id and points to the list',
+    plain.text,
+  )
+
+  // A value starting with "-" could be read as a flag.
+  const dash = await call('t3_thread_start', { project: 'Alpha App', message: 'x', worktree: '-rf' })
+  check(dash.isError && /worktree base/.test(dash.text), 'a value starting with "-" is refused', dash.text)
+
   // Worktree: the first call starts nothing.
   const before = cliCalls().length
   const ask = await call('t3_thread_start', { project: 'Alpha App', message: 'try it on a branch', worktree: 'main' })
@@ -217,6 +241,26 @@ try {
   check(/state=sent thread=mcp:not-in-db/.test(byId.text) && lastCli()?.args.includes('mcp:not-in-db'), 'an id goes straight to the CLI without a database match', byId.text)
   const missing = await call('t3_thread_send', { thread: 'missing:thread', message: 'hi' })
   check(missing.isError && /was not found/.test(missing.text), "a CLI failure comes back as an error with the CLI's message", missing.text)
+  // Titles with colons, and a non-Latin title, are matched by name.
+  {
+    const db = new DatabaseSync(dbFile)
+    const top = JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: null })
+    const thread = db.prepare('insert into orchestration_v2_projection_threads values (?, ?, ?, ?, null, null, ?)')
+    thread.run('thr-c1', '22222222-2222-4222-8222-222222222222', 'Review: PR 4', '2026-12-10T08:00:03Z', top)
+    thread.run('thr-c2', '22222222-2222-4222-8222-222222222222', 'bug:triage', '2026-12-10T08:00:02Z', top)
+    thread.run('thr-c3', '22222222-2222-4222-8222-222222222222', '設計レビュー', '2026-12-10T08:00:01Z', top)
+    db.close()
+  }
+  const spaced = await call('t3_thread_send', { thread: 'Review: PR 4', message: 'hi' })
+  check(!spaced.isError && /Sent to Review: PR 4/.test(spaced.text) && lastCli()?.args.includes('thr-c1'), 'a colon title with a space is found by name', spaced.text)
+  const tight = await call('t3_thread_send', { thread: 'bug:triage', message: 'hi' })
+  check(!tight.isError && lastCli()?.args.includes('thr-c2'), 'a colon title with no space is found by name, not sent as an id', `${tight.text}
+${JSON.stringify(lastCli())}`)
+  const tightShow = await call('t3_thread_show', { thread: 'bug:triage' })
+  check(!tightShow.isError && /SPEAK: bug:triage/.test(tightShow.text), 'show finds a colon title by name', tightShow.text)
+  const kanji = await call('t3_thread_send', { thread: '設計レビュー', message: 'hi' })
+  check(!kanji.isError && lastCli()?.args.includes('thr-c3'), 'a non-Latin title is found by name', kanji.text)
+
   const ambiguous = await call('t3_thread_send', { thread: 'e', message: 'hi' })
   check(ambiguous.isError && /several threads/.test(ambiguous.text), 'an ambiguous title is an error naming the candidates', ambiguous.text)
 

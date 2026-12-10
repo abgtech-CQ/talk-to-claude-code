@@ -6,12 +6,18 @@ import path from 'node:path'
  * Access to T3 Code threads, for driving them by voice.
  *
  * Writes (start, send) and per-thread reads go through the T3 CLI, which talks
- * to the running T3 server and is the supported way in. The CLI takes 2-6 s per
- * call (it starts Electron) and has no "list projects" command, so the reads it
- * cannot do inside a voice call's budget (project and thread names to ids, and
- * the list across every project) come from T3's own state database, opened
- * read-only. Ids still work without the database, so a T3 upgrade that changes
- * its schema breaks name lookup with a clear error, never a wrong answer.
+ * to the running T3 server and is the supported way in. The CLI starts Electron
+ * on every call and was measured at 13-32 s per call under load, and it has no
+ * "list projects" command, so the reads it cannot do inside a voice call's
+ * budget (project and thread names to ids, the list across every project, and
+ * recent messages) come from T3's own state database, opened read-only.
+ *
+ * Ids still work without the database. A T3 upgrade that drops or renames a
+ * table or column makes name lookup fail with a clear error. A renamed key
+ * inside a JSON payload column does not: `settledAt`,
+ * `lineage.relationshipToParent` and the message `text` then read as missing,
+ * so list would include settled or child threads and show would say there is
+ * no reply yet, with no error. Check those keys after a T3 upgrade.
  *
  *   T3_CLI        the CLI to run (default ~/.t3/bin/t3.cmd on Windows)
  *   T3CODE_HOME   T3's data directory (default ~/.t3)
@@ -37,17 +43,28 @@ export function t3StateDb(): string {
  */
 const CMD_UNSAFE = /["%^&|<>!\u0000-\u001f\u007f]/
 
-/** Ids, branch names, provider and model slugs. */
-const ID_SHAPE = /^[A-Za-z0-9:._/@=-]+$/
+/**
+ * Ids, branch names, provider and model slugs. The first character is a letter
+ * or digit, so no value can be read by the CLI as a flag.
+ */
+const ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9:._/@=-]*$/
 
 export function checkId(value: string, what: string): string {
   if (!ID_SHAPE.test(value)) throw new Error(`That ${what} has characters T3 does not use in one: ${JSON.stringify(value)}.`)
   return value
 }
 
-/** A thread title, made safe to pass as one quoted argument. */
+/**
+ * A thread title, made safe to pass as one quoted argument. A trailing
+ * backslash would escape the closing quote, so trailing backslashes go.
+ */
 export function safeTitle(title: string): string {
-  return title.replace(new RegExp(CMD_UNSAFE.source, 'g'), ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+  return title
+    .replace(new RegExp(CMD_UNSAFE.source, 'g'), ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120)
+    .replace(/[\s\\]+$/, '')
 }
 
 /** Chromium's crashpad prints a harmless error line on every CLI start. */
@@ -339,7 +356,7 @@ export function readMessages(threadId: string, limit: number): Promise<T3Message
 // ---------------------------------------------------------------------------
 // Names to ids. A voice user says names, never ids.
 
-const normalise = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, '')
+const normalise = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 
 /** Exact match, then a unique prefix, then a unique substring. */
 function pick<T>(items: T[], ref: string, keys: (item: T) => string[]): { match?: T; candidates: T[] } {
@@ -388,18 +405,31 @@ export interface ResolvedThread {
   known?: T3Thread
 }
 
+/** A T3 thread id: a UUID, or `prefix:token` with no whitespace. */
+const isIdShaped = (ref: string) => UUID.test(ref) || (/^[^:\s]+:\S+$/.test(ref) && ID_SHAPE.test(ref))
+
 /**
- * A thread by title or id. An id goes to the CLI as is, without a database
- * check, so ids keep working whatever happens to the database.
+ * A thread by title or id. Titles come first: a reference is taken as an id
+ * only when it is shaped like one and no open thread has it as its title, so
+ * "Fix: login bug" and "bug:login" are found by name. An id goes to the CLI as
+ * is, without a database match, so ids keep working whatever happens to the
+ * database.
  */
 export async function resolveThread(ref: string, projectId?: string): Promise<ResolvedThread> {
   const trimmed = ref.trim()
-  if (trimmed.includes(':') || UUID.test(trimmed)) {
+  const idShaped = isIdShaped(trimmed)
+  let threads: T3Thread[]
+  try {
+    threads = await listThreads(projectId)
+  } catch (err) {
+    if (!idShaped) throw err
+    threads = []
+  }
+  if (idShaped && !threads.some(t => normalise(t.title) === normalise(trimmed))) {
     const id = checkId(trimmed, 'thread id')
     const known = await threadById(id)
     return { id, title: known?.title || 'the thread', status: known?.status, known }
   }
-  const threads = await listThreads(projectId)
   const { match, candidates } = pick(threads, trimmed, t => [t.title])
   if (match) return { id: checkId(match.id, 'thread id'), title: match.title, status: match.status, known: match }
   if (candidates.length > 1) {

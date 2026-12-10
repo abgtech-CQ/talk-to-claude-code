@@ -1425,13 +1425,16 @@ function registerT3Tools(server: McpServer): void {
             const nested = out.thread as Record<string, unknown> | undefined
             threadId = String(out.threadId ?? nested?.threadId ?? out.id ?? '')
           } catch {
-            threadId = stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean).at(-1) ?? ''
+            // No id to report: a guessed one would point the follow-up at nothing.
           }
           return {
             text:
-              `[t3 state=started thread=${threadId || 'unknown'}]\n` +
+              `[t3 state=started${threadId ? ` thread=${threadId}` : ''}]\n` +
               `SPEAK: Started "${name}" in ${target.title}${worktree ? ' on a new worktree' : ''}.\n\n` +
-              `Check on it with t3_thread_show thread="${threadId || name}".`,
+              (threadId
+                ? `Check on it with t3_thread_show thread="${threadId}".`
+                : `T3 did not say the new thread's id. Find it with t3_thread_list project="${target.title}", ` +
+                  `or check on it with t3_thread_show thread="${name}".`),
             state: 'started',
             extra: { thread: threadId, worktree: worktree !== undefined, cliMs: ms },
           }
