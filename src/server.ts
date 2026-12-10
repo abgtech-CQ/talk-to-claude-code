@@ -16,6 +16,7 @@ import {
 } from './transcript.js'
 import { brief, logCall } from './log.js'
 import {
+  archiveThread,
   checkId,
   isBusy,
   listThreads,
@@ -706,12 +707,14 @@ export function createServer(): McpServer {
         'speaks meanwhile, deal with what they said first.\n\n' +
         'Be patient. These sessions edit code and run builds: five to ten minutes for one request is ordinary, ' +
         'and the first minute often produces no visible step at all. Several polls returning no new output do ' +
-        'NOT mean it has stalled — the elapsed counter in each result shows it is still running. Give up only ' +
+        'NOT mean it has stalled: the elapsed counter in each result shows it is still running. Give up only ' +
         'if the result says the session is waiting on human input, or if elapsed passes about fifteen minutes.\n\n' +
         'T3 Code threads: the user also works in T3 Code. t3_thread_list names their threads (one project, ' +
         'or all), t3_thread_start starts a new thread in a project, t3_thread_send sends a message to a ' +
-        'thread, and t3_thread_show is how you check on one: its status and its latest reply. Refer to ' +
-        'projects and threads by name. A start in a new worktree needs the user\'s spoken yes: the first ' +
+        'thread, and t3_thread_show is how you check on one: its status and its latest reply. ' +
+        't3_thread_archive archives a finished thread so it leaves the list: use it only after ' +
+        't3_thread_show shows the thread is done and its job is really complete; it leaves a thread that ' +
+        'is working or waiting on an answer as it is. Refer to projects and threads by name. A start in a new worktree needs the user\'s spoken yes: the first ' +
         'call only asks, and you call again with its code once they say yes.\n\n' +
         ROUTING_RULE +
         RELAY_DISCIPLINE,
@@ -1241,7 +1244,7 @@ const logLate = (tool: string, detail: Record<string, unknown>) => (outcome: Lat
 
 function assertT3Writable(): void {
   if (isReadOnly()) {
-    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). No T3 thread can be started or messaged.')
+    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). No T3 thread can be started, messaged or archived.')
   }
 }
 
@@ -1279,8 +1282,8 @@ function registerT3Tools(server: McpServer): void {
     {
       title: 'List T3 Code threads',
       description:
-        "Name the user's open T3 Code threads, newest first, with what each is doing. Give a project name for " +
-        'one project; leave it out for every project.',
+        "Name the user's open T3 Code threads, newest first, with what each is doing. Archived threads are " +
+        'left out. Give a project name for one project; leave it out for every project.',
       inputSchema: {
         project: z.string().optional().describe('Project name (or folder name). Omit for all projects.'),
         detailed: z.boolean().optional().describe('Name every thread in the spoken line, not just the first few.'),
@@ -1315,7 +1318,8 @@ function registerT3Tools(server: McpServer): void {
             `[t3 state=listed count=${rows.length}]\n` +
             `SPEAK: ${plural(rows.length, 'open thread')} ${scope}: ${spoken}${more}.\n\n` +
             `${lines.join('\n')}\n\n` +
-            '(For you, not to read aloud. Check on one with t3_thread_show; message one with t3_thread_send.)',
+            '(For you, not to read aloud. Check on one with t3_thread_show; message one with t3_thread_send; ' +
+              'archive a finished one with t3_thread_archive.)',
           state: 'listed',
           extra: { count: rows.length, scope: target ? 'project' : 'all' },
         }
@@ -1557,6 +1561,88 @@ function registerT3Tools(server: McpServer): void {
             (shown.length > 0 ? `Recent messages (for you, not to read aloud):\n${shown.join('\n\n')}` : 'No messages yet.'),
           state: 'shown',
           extra: { thread: target.id, status: rawStatus, source },
+        }
+      })
+    },
+  )
+
+  server.registerTool(
+    't3_thread_archive',
+    {
+      title: 'Archive a finished T3 Code thread',
+      description:
+        'Archive a finished T3 Code thread, named by its title, so it no longer appears in t3_thread_list. ' +
+        'Use it only after t3_thread_show shows the thread is done and its job is really complete. A thread ' +
+        'that is working, queued or waiting on an answer is left as it is, and nothing changes.',
+      inputSchema: {
+        thread: z.string().min(1).describe('Thread title (or id).'),
+        project: z.string().optional().describe('Project name, to narrow the thread lookup.'),
+      },
+    },
+    async ({ thread, project }) => {
+      describeClientOnce(server)
+      return t3Call('t3_thread_archive', { thread, project }, async startedAt => {
+        assertT3Writable()
+        const projectId = project ? (await resolveProject(project)).id : undefined
+        const target = await resolveThread(thread, projectId)
+        const leftAlone = (name: string, why: string, state: 'busy' | 'waiting', extra: Record<string, unknown>) => ({
+          text:
+            `[t3 state=${state} thread=${target.id}]\n` +
+            `SPEAK: ${name} ${why}, so I left it as it is.\n\n` +
+            'Nothing was archived. Check on it with t3_thread_show and archive it once it is done.',
+          state,
+          extra: { thread: target.id, ...extra },
+        })
+        // The database answers in milliseconds: refuse what it already shows
+        // busy before spending a CLI call. T3's live state is checked again
+        // just before the archive.
+        if (target.known && target.known.pendingRequests > 0) {
+          return leftAlone(target.title, 'is waiting on an answer from you', 'waiting', { source: 'db' })
+        }
+        if (target.known && isBusy(target.known.status)) {
+          return leftAlone(target.title, 'is still working', 'busy', { status: target.known.status, source: 'db' })
+        }
+        const result = await archiveThread(target.id, {
+          timeoutMs: cliBudget(startedAt),
+          onLate: logLate('t3_thread_archive', { thread: target.id }),
+          onRevokeError: error => logCall('t3_thread_archive.revoke_failed', { thread: target.id, error: brief(error, 300) }),
+        })
+        const name = target.known ? target.title : (result.title ?? target.title)
+        const revokeNote = result.revokeError
+          ? `\n\nNote: the one-time T3 sign-in used for this could not be revoked (${brief(result.revokeError, 200)}). ` +
+            'It is logged as t3_thread_archive.revoke_failed.'
+          : ''
+        const extra = { thread: target.id, ...(result.revokeError ? { revokeFailed: true } : {}) }
+        switch (result.outcome) {
+          case 'waiting':
+            return leftAlone(name, 'is waiting on an answer from you', 'waiting', { ...extra, source: 't3' })
+          case 'busy':
+            return leftAlone(name, 'is still working', 'busy', { ...extra, status: result.status, source: 't3' })
+          case 'already':
+            return {
+              text: `[t3 state=already_archived thread=${target.id}]\nSPEAK: ${name} is already archived.${revokeNote}`,
+              state: 'already_archived',
+              extra,
+            }
+          case 'pending':
+            return {
+              text:
+                `[t3 state=pending thread=${target.id}]\n` +
+                `SPEAK: T3 is slow right now; ${name} is still being archived.\n\n` +
+                'The archive is still running and was not cut off. Do not archive it again: check with ' +
+                't3_thread_list in a minute; once it is archived it is no longer listed.',
+              state: 'pending',
+              extra,
+            }
+          case 'archived':
+            return {
+              text:
+                `[t3 state=archived thread=${target.id}]\n` +
+                `SPEAK: Archived ${name}.\n\n` +
+                `It no longer appears in t3_thread_list.${revokeNote}`,
+              state: 'archived',
+              extra,
+            }
         }
       })
     },

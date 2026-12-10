@@ -8,13 +8,17 @@
 //   - the message only ever travels on stdin, byte for byte, never on a
 //     cmd.exe command line; a title with spaces stays one argument;
 //   - a worktree start takes a second call with a one-time code;
-//   - read-only mode refuses start and send; every call is logged.
+//   - archive goes through T3's MCP endpoint with a one-time full-access
+//     credential that is always revoked, and refuses a busy thread;
+//   - read-only mode refuses start, send and archive; every call is logged.
 //
 //   npm run build && node scripts/check-t3.mjs
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { createHash } from 'node:crypto'
+import http from 'node:http'
 
 const dir = mkdtempSync(path.join(os.tmpdir(), 't3-check-'))
 const logFile = path.join(dir, 'calls.log')
@@ -46,6 +50,8 @@ if (group === 'thread' && verb === 'list') {
 } else if (group === 'thread' && verb === 'start') {
   if (process.env.T3_FAKE_START_PLAIN) console.log('Started a thread.')
   else console.log(JSON.stringify({ threadId: 'thr-new' }))
+} else if (group === 'auth' && verb === 'session') {
+  console.log(JSON.stringify({ sessionId: 'sess-1', token: 'approver-token', role: 'owner' }))
 } else if (group === 'thread' && verb === 'send') {
   if (args.includes('missing:thread')) { console.log('Thread missing:thread was not found.'); process.exit(1) }
   console.log(JSON.stringify({ ok: true }))
@@ -98,6 +104,7 @@ if (process.platform === 'win32') {
     JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: '2026-12-09T00:00:00Z' }))
   thread.run('thr-sub', '22222222-2222-4222-8222-222222222222', 'A subagent', '2026-12-10T10:00:04Z',
     JSON.stringify({ lineage: { relationshipToParent: 'delegate' }, settledAt: null }))
+  db.prepare("insert into orchestration_v2_projection_threads values ('thr-gone', '11111111-1111-4111-8111-111111111111', 'Archived old work', '2026-12-10T10:00:05Z', '2026-12-10T10:00:06Z', null, ?)").run(top)
   const run = db.prepare('insert into orchestration_v2_projection_runs values (?, ?, ?, ?)')
   run.run('r1', 'thr-a1', 1, 'completed')
   run.run('r2', 'thr-a1', 2, 'running')
@@ -115,6 +122,89 @@ if (process.platform === 'win32') {
   add(5, 'user', 'one more thing')
   db.close()
 }
+
+// A fake T3 server: the OAuth endpoints for MCP clients, and /mcp with the two
+// orchestrator tools the archive uses, backed by `live`.
+const live = new Map([
+  ['thr-a2', { title: 'Write release notes', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
+  ['thr-c1', { title: 'Review: PR 4', status: 'running', activeRunId: 'run-x', pendingRequestCount: 0, archived: false }],
+  ['thr-c2', { title: 'bug:triage', status: 'completed', activeRunId: null, pendingRequestCount: 1, archived: false }],
+  ['thr-c3', { title: '設計レビュー', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
+  ['thr-d1', { title: 'Tidy docs', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
+  ['mcp:old', { title: 'Old archived', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: true }],
+])
+const t3 = { issued: [], revoked: [], organize: [], challenges: new Map(), codes: new Map() }
+const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
+const { StreamableHTTPServerTransport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js')
+const { z } = await import('zod')
+const fakeMcp = () => {
+  const mcp = new McpServer({ name: 'fake-t3', version: '0.0.1' })
+  mcp.registerTool('t3_thread_read', { inputSchema: { threadId: z.string(), limit: z.number().optional() } }, async ({ threadId }) => {
+    const thread = live.get(threadId)
+    if (!thread) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ _tag: 'OrchestratorMcpFailure', code: 'not_found', message: `Thread ${threadId} was not found.` }) }] }
+    return { content: [{ type: 'text', text: 'thread' }], structuredContent: { thread: { threadId, ...thread } } }
+  })
+  mcp.registerTool('t3_thread_organize', { inputSchema: { threadId: z.string(), action: z.string() } }, async ({ threadId, action }) => {
+    t3.organize.push({ threadId, action })
+    const delay = Number(process.env.T3_FAKE_ARCHIVE_DELAY_MS || 0)
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+    const thread = live.get(threadId)
+    if (thread?.archived) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ _tag: 'OrchestratorMcpFailure', code: 'orchestration_error', message: `Thread ${threadId} is already archived.` }) }] }
+    thread.archived = true
+    {
+      const db = new DatabaseSync(dbFile)
+      db.prepare('update orchestration_v2_projection_threads set archived_at = ? where thread_id = ?').run(new Date().toISOString(), threadId)
+      db.close()
+    }
+    return { content: [{ type: 'text', text: 'ok' }], structuredContent: { sequence: t3.organize.length } }
+  })
+  return mcp
+}
+const readBody = req => new Promise(resolve => { let b = ''; req.setEncoding('utf8'); req.on('data', c => (b += c)); req.on('end', () => resolve(b)) })
+const sendJson = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
+const fakeT3 = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x')
+  const bearer = (req.headers.authorization ?? '').replace(/^Bearer /, '')
+  if (url.pathname === '/mcp') {
+    if (!t3.issued.includes(bearer) || t3.revoked.includes(bearer)) return sendJson(res, 401, { error: 'invalid_token' })
+    const body = JSON.parse((await readBody(req)) || 'null')
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
+    await fakeMcp().connect(transport)
+    return transport.handleRequest(req, res, body)
+  }
+  const raw = await readBody(req)
+  if (url.pathname === '/oauth/mcp/register') return sendJson(res, 201, { client_id: 'client-1' })
+  if (url.pathname === '/oauth/mcp/approval') {
+    if (bearer !== 'approver-token') return sendJson(res, 401, { message: 'Not signed in.' })
+    const a = JSON.parse(raw)
+    t3.challenges.set(a.state, a.code_challenge)
+    return sendJson(res, 200, { csrfToken: 'csrf-1', oneClickAccess: ['read-only', 'full-access'] })
+  }
+  if (url.pathname === '/oauth/mcp/decision') {
+    const { authorization, decision } = JSON.parse(raw)
+    if (bearer !== 'approver-token' || decision.access !== 'full-access' || decision.csrfToken !== 'csrf-1') return sendJson(res, 400, { message: 'bad decision' })
+    const code = `code-${t3.codes.size + 1}`
+    t3.codes.set(code, t3.challenges.get(authorization.state))
+    return sendJson(res, 200, { redirectTo: `${authorization.redirect_uri}?code=${code}&state=${authorization.state}` })
+  }
+  if (url.pathname === '/oauth/mcp/token') {
+    const form = new URLSearchParams(raw)
+    const challenge = t3.codes.get(form.get('code'))
+    t3.codes.delete(form.get('code'))
+    if (!challenge || createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url') !== challenge) return sendJson(res, 400, { error: 'invalid_grant' })
+    const token = `mcp-token-${t3.issued.length + 1}`
+    t3.issued.push(token)
+    return sendJson(res, 200, { access_token: token, token_type: 'Bearer', expires_in: 2592000 })
+  }
+  if (url.pathname === '/oauth/mcp/revoke') {
+    if (process.env.T3_FAKE_REVOKE_FAIL) return sendJson(res, 500, { message: 'revoke broke' })
+    t3.revoked.push(new URLSearchParams(raw).get('token'))
+    return sendJson(res, 200, {})
+  }
+  sendJson(res, 404, {})
+})
+await new Promise(resolve => fakeT3.listen(0, '127.0.0.1', resolve))
+process.env.T3_ORIGIN = `http://127.0.0.1:${fakeT3.address().port}`
 
 process.env.T3_CLI = fakeCli
 process.env.T3_STATE_DB = dbFile
@@ -156,6 +246,7 @@ try {
   )
   check(!/thr-|1111|2222/.test(allSpeak), 'the spoken line carries no ids', allSpeak)
   check(!/Old work|A subagent/.test(all.text), 'settled threads and child threads are left out', all.text)
+  check(!/Archived old work/.test(all.text), 'archived threads are left out', all.text)
   check(/needs an answer/.test(allSpeak) && !/Write release notes \(needs/.test(allSpeak), 'only a pending request reads as needing an answer', allSpeak)
 
   // List one project, by its folder name.
@@ -304,13 +395,78 @@ ${JSON.stringify(lastCli())}`)
   }
   check(lastCli()?.stdin === 'slow one' && lateLog?.ok === true, 'the slow send was not cut off, and its outcome is logged late', JSON.stringify(lateLog))
 
+  // Archive: refused from the database for a busy thread, without the CLI.
+  {
+    const before = cliCalls().length
+    const busy = await call('t3_thread_archive', { thread: 'Fix login bug' })
+    check(/state=busy/.test(busy.text) && /SPEAK: Fix login bug is still working/.test(busy.text) && cliCalls().length === before && t3.issued.length === 0,
+      'archive refuses a thread the database shows working, before any CLI call', busy.text)
+    const waiting = await call('t3_thread_archive', { thread: 'Redesign homepage' })
+    check(/state=waiting/.test(waiting.text) && /waiting on an answer/.test(waiting.text) && cliCalls().length === before,
+      'archive refuses a thread waiting on an answer', waiting.text)
+  }
+  // Archive by name: T3's organize tool with the right id, credential revoked.
+  const archived = await call('t3_thread_archive', { thread: 'release notes' })
+  check(!archived.isError && /state=archived thread=thr-a2/.test(archived.text) && /SPEAK: Archived Write release notes\.$/m.test(archived.text),
+    'archive by name archives and confirms', archived.text)
+  check(JSON.stringify(t3.organize) === JSON.stringify([{ threadId: 'thr-a2', action: 'archive' }]), 'archive calls organize once with the id and "archive"', JSON.stringify(t3.organize))
+  check(JSON.stringify(lastCli()?.args.slice(0, 3)) === JSON.stringify(['auth', 'session', 'issue']) && lastCli()?.args.includes('2m'),
+    'the approving session comes from the CLI with a 2 minute life', JSON.stringify(lastCli()?.args))
+  check(t3.issued.length === 1 && t3.revoked.includes(t3.issued[0]), 'the archive credential is revoked after the call', JSON.stringify(t3))
+  const afterList = await call('t3_thread_list', { project: 'Alpha App' })
+  check(!/Write release notes/.test(afterList.text), 'an archived thread leaves the list', afterList.text)
+
+  // Live state wins over the database: busy, waiting, already archived.
+  const liveBusy = await call('t3_thread_archive', { thread: 'Review: PR 4' })
+  check(/state=busy/.test(liveBusy.text) && !t3.organize.some(o => o.threadId === 'thr-c1') && !live.get('thr-c1').archived,
+    'archive refuses a thread T3 says has a run going, and does not archive it', liveBusy.text)
+  const liveWaiting = await call('t3_thread_archive', { thread: 'bug:triage' })
+  check(/state=waiting/.test(liveWaiting.text) && !t3.organize.some(o => o.threadId === 'thr-c2'), 'archive refuses a thread T3 says has a pending question', liveWaiting.text)
+  const already = await call('t3_thread_archive', { thread: 'mcp:old' })
+  check(/state=already_archived/.test(already.text) && /already archived/.test(speakOf(already.text)) && !t3.organize.some(o => o.threadId === 'mcp:old'),
+    'an already archived thread is reported, not archived again', already.text)
+  check(t3.issued.every(tok => t3.revoked.includes(tok)), 'every credential is revoked, refused calls included', JSON.stringify(t3))
+
+  // A revoke that fails is reported and logged, and the archive still stands.
+  {
+    const db = new DatabaseSync(dbFile)
+    db.prepare("insert into orchestration_v2_projection_threads values ('thr-d1', '22222222-2222-4222-8222-222222222222', 'Tidy docs', '2026-12-10T07:00:00Z', null, null, ?)")
+      .run(JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: null }))
+    db.close()
+  }
+  process.env.T3_FAKE_REVOKE_FAIL = '1'
+  const revokeFail = await call('t3_thread_archive', { thread: 'Tidy docs', project: 'Beta Site' }).catch(e => ({ text: String(e), isError: true }))
+  delete process.env.T3_FAKE_REVOKE_FAIL
+  check(!revokeFail.isError && /state=archived/.test(revokeFail.text) && /could not be revoked/.test(revokeFail.text), 'a failed revoke is named in the result', revokeFail.text)
+
+  // A slow archive returns pending at the cap and still lands.
+  process.env.T3_CLI_TIMEOUT_MS = '6000'
+  process.env.T3_FAKE_ARCHIVE_DELAY_MS = '10000'
+  const a0 = Date.now()
+  const slowArchive = await call('t3_thread_archive', { thread: '設計レビュー' })
+  const slowArchiveMs = Date.now() - a0
+  delete process.env.T3_CLI_TIMEOUT_MS
+  delete process.env.T3_FAKE_ARCHIVE_DELAY_MS
+  check(!slowArchive.isError && /state=pending/.test(slowArchive.text) && slowArchiveMs < 7500, `a slow archive returns pending at the cap (${slowArchiveMs}ms)`, slowArchive.text)
+  let archiveLate
+  for (let waited = 0; !archiveLate && waited < 20_000; waited += 250) {
+    await new Promise(resolve => setTimeout(resolve, 250))
+    archiveLate = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).find(e => e.tool === 't3_thread_archive.late')
+  }
+  await new Promise(resolve => setTimeout(resolve, 300))
+  check(archiveLate?.ok === true && live.get('thr-c3').archived && t3.revoked.includes(t3.issued.at(-1)),
+    'the slow archive was not cut off, its outcome is logged late, and its credential is revoked after', JSON.stringify(archiveLate))
+  check(!readFileSync(logFile, 'utf8').includes('mcp-token-') && !readFileSync(logFile, 'utf8').includes('approver-token'), 'no token is ever logged')
+
   // Read-only refuses writes but still reads.
   process.env.CLAUDE_REMOTE_MCP_READONLY = '1'
   const callsBefore = cliCalls().length
   const roStart = await call('t3_thread_start', { project: 'Alpha App', message: 'x' })
   const roSend = await call('t3_thread_send', { thread: 'Fix login bug', message: 'x' })
+  const roArchive = await call('t3_thread_archive', { thread: 'Redesign homepage' })
   const roList = await call('t3_thread_list', {})
-  check(roStart.isError && roSend.isError && /read-only/.test(roStart.text) && cliCalls().length === callsBefore, 'read-only refuses start and send without running the CLI')
+  check(roStart.isError && roSend.isError && roArchive.isError && /read-only/.test(roArchive.text) && cliCalls().length === callsBefore,
+    'read-only refuses start, send and archive without running the CLI', roArchive.text)
   check(!roList.isError, 'read-only still lists')
   delete process.env.CLAUDE_REMOTE_MCP_READONLY
 
@@ -318,12 +474,14 @@ ${JSON.stringify(lastCli())}`)
   const log = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
   const tools = new Set(log.map(e => e.tool))
   check(
-    ['t3_thread_list', 't3_thread_list.result', 't3_thread_start.result', 't3_thread_send.result', 't3_thread_send.error', 't3_thread_show.result'].every(t => tools.has(t)),
+    ['t3_thread_list', 't3_thread_list.result', 't3_thread_start.result', 't3_thread_send.result', 't3_thread_send.error', 't3_thread_show.result', 't3_thread_archive.result', 't3_thread_archive.error', 't3_thread_archive.revoke_failed'].every(t => tools.has(t)),
     'calls, results and errors are logged',
     [...tools].join(', '),
   )
 } finally {
   await client.close()
+  fakeT3.closeAllConnections?.()
+  fakeT3.close()
   rmSync(dir, { recursive: true, force: true })
 }
 
