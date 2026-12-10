@@ -141,6 +141,7 @@ const fakeMcp = () => {
   const mcp = new McpServer({ name: 'fake-t3', version: '0.0.1' })
   mcp.registerTool('t3_thread_read', { inputSchema: { threadId: z.string(), limit: z.number().optional() } }, async ({ threadId }) => {
     const thread = live.get(threadId)
+    if (process.env.T3_FAKE_NO_THREAD) return { content: [{ type: 'text', text: 'thread' }], structuredContent: {} }
     if (!thread) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ _tag: 'OrchestratorMcpFailure', code: 'not_found', message: `Thread ${threadId} was not found.` }) }] }
     return { content: [{ type: 'text', text: 'thread' }], structuredContent: { thread: { threadId, ...thread } } }
   })
@@ -438,6 +439,18 @@ ${JSON.stringify(lastCli())}`)
   const revokeFail = await call('t3_thread_archive', { thread: 'Tidy docs', project: 'Beta Site' }).catch(e => ({ text: String(e), isError: true }))
   delete process.env.T3_FAKE_REVOKE_FAIL
   check(!revokeFail.isError && /state=archived/.test(revokeFail.text) && /could not be revoked/.test(revokeFail.text), 'a failed revoke is named in the result', revokeFail.text)
+  process.env.T3_FAKE_REVOKE_FAIL = '1'
+  const busyRevokeFail = await call('t3_thread_archive', { thread: 'Review: PR 4' }).catch(e => ({ text: String(e), isError: true }))
+  delete process.env.T3_FAKE_REVOKE_FAIL
+  check(!busyRevokeFail.isError && /state=busy/.test(busyRevokeFail.text) && /could not be revoked/.test(busyRevokeFail.text),
+    'a failed revoke is named when T3 says the thread is busy', busyRevokeFail.text)
+
+  // A read that reports no thread record archives nothing.
+  process.env.T3_FAKE_NO_THREAD = '1'
+  const noRecord = await call('t3_thread_archive', { thread: 'Review: PR 4' }).catch(e => ({ text: String(e), isError: true }))
+  delete process.env.T3_FAKE_NO_THREAD
+  check(noRecord.isError && /did not report the thread's state/.test(noRecord.text) && !t3.organize.some(o => o.threadId === 'thr-c1') && !live.get('thr-c1').archived,
+    'a missing thread record archives nothing', noRecord.text)
 
   // A slow archive returns pending at the cap and still lands.
   process.env.T3_CLI_TIMEOUT_MS = '6000'

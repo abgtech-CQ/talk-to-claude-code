@@ -671,7 +671,10 @@ export async function archiveThread(
       }),
     )
     const read = await callT3(client, 't3_thread_read', { threadId, limit: 1 }, left())
-    const thread = (read.thread ?? {}) as LiveThread
+    if (!read.thread || typeof read.thread !== 'object') {
+      throw new Error("T3 did not report the thread's state, so nothing was archived.")
+    }
+    const thread = read.thread as LiveThread
     const title = typeof thread.title === 'string' && thread.title ? thread.title : undefined
     if (thread.archived) {
       result = { outcome: 'already', title }

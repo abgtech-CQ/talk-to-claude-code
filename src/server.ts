@@ -1585,11 +1585,17 @@ function registerT3Tools(server: McpServer): void {
         assertT3Writable()
         const projectId = project ? (await resolveProject(project)).id : undefined
         const target = await resolveThread(thread, projectId)
-        const leftAlone = (name: string, why: string, state: 'busy' | 'waiting', extra: Record<string, unknown>) => ({
+        const leftAlone = (
+          name: string,
+          why: string,
+          state: 'busy' | 'waiting',
+          extra: Record<string, unknown>,
+          note = '',
+        ) => ({
           text:
             `[t3 state=${state} thread=${target.id}]\n` +
             `SPEAK: ${name} ${why}, so I left it as it is.\n\n` +
-            'Nothing was archived. Check on it with t3_thread_show and archive it once it is done.',
+            `Nothing was archived. Check on it with t3_thread_show and archive it once it is done.${note}`,
           state,
           extra: { thread: target.id, ...extra },
         })
@@ -1615,9 +1621,9 @@ function registerT3Tools(server: McpServer): void {
         const extra = { thread: target.id, ...(result.revokeError ? { revokeFailed: true } : {}) }
         switch (result.outcome) {
           case 'waiting':
-            return leftAlone(name, 'is waiting on an answer from you', 'waiting', { ...extra, source: 't3' })
+            return leftAlone(name, 'is waiting on an answer from you', 'waiting', { ...extra, source: 't3' }, revokeNote)
           case 'busy':
-            return leftAlone(name, 'is still working', 'busy', { ...extra, status: result.status, source: 't3' })
+            return leftAlone(name, 'is still working', 'busy', { ...extra, status: result.status, source: 't3' }, revokeNote)
           case 'already':
             return {
               text: `[t3 state=already_archived thread=${target.id}]\nSPEAK: ${name} is already archived.${revokeNote}`,
