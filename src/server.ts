@@ -15,6 +15,22 @@ import {
   type Turn,
 } from './transcript.js'
 import { brief, logCall } from './log.js'
+import {
+  checkId,
+  isBusy,
+  listThreads,
+  parseJson,
+  resolveProject,
+  resolveThread,
+  runCli,
+  safeTitle,
+  say,
+  statusWord,
+  cliWaitCap,
+  readMessages,
+  type LateOutcome,
+} from './t3.js'
+import { randomBytes } from 'node:crypto'
 
 /** Shared across every MCP session this process serves. */
 export const receipts = new ReceiptListener()
@@ -692,6 +708,11 @@ export function createServer(): McpServer {
         'and the first minute often produces no visible step at all. Several polls returning no new output do ' +
         'NOT mean it has stalled — the elapsed counter in each result shows it is still running. Give up only ' +
         'if the result says the session is waiting on human input, or if elapsed passes about fifteen minutes.\n\n' +
+        'T3 Code threads: the user also works in T3 Code. t3_thread_list names their threads (one project, ' +
+        'or all), t3_thread_start starts a new thread in a project, t3_thread_send sends a message to a ' +
+        'thread, and t3_thread_show is how you check on one: its status and its latest reply. Refer to ' +
+        'projects and threads by name. A start in a new worktree needs the user\'s spoken yes: the first ' +
+        'call only asks, and you call again with its code once they say yes.\n\n' +
         ROUTING_RULE +
         RELAY_DISCIPLINE,
     },
@@ -1196,5 +1217,348 @@ export function createServer(): McpServer {
     },
   )
 
+  registerT3Tools(server)
+
   return server
+}
+
+// ---------------------------------------------------------------------------
+// T3 Code threads.
+
+/** What is left of the call ceiling for one CLI run, never less than 3 s. */
+function cliBudget(startedAt: number): number {
+  return Math.min(cliWaitCap(), Math.max(3_000, CALL_CEILING_MS - (Date.now() - startedAt)))
+}
+
+/** Log what a write the call stopped waiting for finally did. */
+const logLate = (tool: string, detail: Record<string, unknown>) => (outcome: LateOutcome) =>
+  logCall(`${tool}.late`, {
+    ...detail,
+    ok: outcome.ok,
+    ms: outcome.ms,
+    ...(outcome.ok ? {} : { error: brief(outcome.error, 300) }),
+  })
+
+function assertT3Writable(): void {
+  if (isReadOnly()) {
+    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). No T3 thread can be started or messaged.')
+  }
+}
+
+/**
+ * Starts waiting on the user's spoken yes for a new worktree, keyed by code.
+ * Shared across MCP sessions, like `runtime`, so a reconnect between the ask
+ * and the yes does not lose it.
+ */
+const worktreeConfirms = new Map<string, { args: string; expires: number }>()
+const CONFIRM_TTL_MS = 5 * 60_000
+
+/** Run a T3 tool body with entry, result and error logging. */
+async function t3Call(
+  tool: string,
+  detail: Record<string, unknown>,
+  body: (startedAt: number) => Promise<{ text: string; state: string; extra?: Record<string, unknown> }>,
+) {
+  const startedAt = Date.now()
+  logCall(tool, detail)
+  try {
+    const out = await body(startedAt)
+    logCall(`${tool}.result`, { state: out.state, ms: Date.now() - startedAt, ...out.extra })
+    return text(out.text)
+  } catch (err) {
+    logCall(`${tool}.error`, { ms: Date.now() - startedAt, error: brief(err instanceof Error ? err.message : err, 300) })
+    return failure(err)
+  }
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+function registerT3Tools(server: McpServer): void {
+  server.registerTool(
+    't3_thread_list',
+    {
+      title: 'List T3 Code threads',
+      description:
+        "Name the user's open T3 Code threads, newest first, with what each is doing. Give a project name for " +
+        'one project; leave it out for every project.',
+      inputSchema: {
+        project: z.string().optional().describe('Project name (or folder name). Omit for all projects.'),
+        detailed: z.boolean().optional().describe('Name every thread in the spoken line, not just the first few.'),
+      },
+    },
+    async ({ project, detailed }) => {
+      describeClientOnce(server)
+      return t3Call('t3_thread_list', { project, detailed }, async () => {
+        // From the database, not the CLI: the CLI takes 2-30 s depending on
+        // load, which a voice call cannot afford for a read.
+        const target = project ? await resolveProject(project) : undefined
+        const rows = (await listThreads(target?.id)).map(t => ({
+          id: t.id,
+          title: t.title,
+          status: statusWord(t.status, t.pendingRequests),
+          project: t.projectTitle,
+        }))
+        const scope = target ? `in ${target.title}` : 'across your projects'
+
+        if (rows.length === 0) {
+          return { text: `[t3 state=listed count=0]\nSPEAK: No open threads ${scope}.`, state: 'listed', extra: { count: 0 } }
+        }
+        const cap = detailed ? rows.length : 6
+        const spoken = rows
+          .slice(0, cap)
+          .map(r => `${r.title} (${r.status}${target ? '' : `, ${r.project}`})`)
+          .join('; ')
+        const more = rows.length > cap ? `; and ${rows.length - cap} more` : ''
+        const lines = rows.map(r => `- ${r.title} | ${r.status} | project=${r.project} | thread=${r.id}`)
+        return {
+          text:
+            `[t3 state=listed count=${rows.length}]\n` +
+            `SPEAK: ${plural(rows.length, 'open thread')} ${scope}: ${spoken}${more}.\n\n` +
+            `${lines.join('\n')}\n\n` +
+            '(For you, not to read aloud. Check on one with t3_thread_show; message one with t3_thread_send.)',
+          state: 'listed',
+          extra: { count: rows.length, scope: target ? 'project' : 'all' },
+        }
+      })
+    },
+  )
+
+  server.registerTool(
+    't3_thread_start',
+    {
+      title: 'Start a T3 Code thread',
+      description:
+        'Start a new T3 Code thread in a project with the user\'s message as its first request, and return at ' +
+        'once (check on it later with t3_thread_show). Runs in the project folder unless `worktree` is set. ' +
+        'A worktree start takes two calls: the first starts nothing and returns a code and a question for ' +
+        'the user; only after they say yes out loud, call again with the same arguments plus that code as ' +
+        '`confirm`.',
+      inputSchema: {
+        project: z.string().min(1).describe('Project name (or folder name).'),
+        message: z.string().min(1).describe(VERBATIM),
+        title: z.string().optional().describe('Thread title. Defaults to the message\'s first line.'),
+        worktree: z
+          .string()
+          .optional()
+          .describe('Run in a new git worktree based on this branch, tag or commit (for example main). Needs a confirm.'),
+        branch: z.string().optional().describe('Branch name for the new worktree.'),
+        provider: z.string().optional().describe('Provider instance id. Pass with model.'),
+        model: z.string().optional().describe('Model slug. Defaults to the project\'s default model.'),
+        confirm: z
+          .string()
+          .optional()
+          .describe('The code a previous worktree call returned, sent only after the user said yes.'),
+      },
+    },
+    async ({ project, message, title, worktree, branch, provider, model, confirm }) => {
+      describeClientOnce(server)
+      return t3Call(
+        't3_thread_start',
+        { project, message: brief(message), title, worktree, branch, provider, model, confirm: confirm !== undefined },
+        async startedAt => {
+          assertT3Writable()
+          if (branch && !worktree) throw new Error('A branch name only applies to a worktree start: also say which base to use.')
+          if (provider && !model) throw new Error('A provider needs a model too.')
+          const target = await resolveProject(project)
+          const args = ['thread', 'start', '--json']
+          const cleanTitle = title ? safeTitle(title) : ''
+          if (cleanTitle) args.push('--title', cleanTitle)
+          if (provider) args.push('--provider', checkId(provider, 'provider id'))
+          if (model) args.push('--model', checkId(model, 'model'))
+
+          if (worktree) {
+            checkId(worktree, 'worktree base')
+            if (branch) checkId(branch, 'branch name')
+            const key = JSON.stringify({ project: target.id, message, title: cleanTitle, worktree, branch, provider, model })
+            const now = Date.now()
+            for (const [code, entry] of worktreeConfirms) if (entry.expires < now) worktreeConfirms.delete(code)
+
+            if (confirm === undefined) {
+              const code = randomBytes(4).toString('hex')
+              worktreeConfirms.set(code, { args: key, expires: now + CONFIRM_TTL_MS })
+              return {
+                text:
+                  `[t3 state=confirm_worktree code=${code}]\n` +
+                  `SPEAK: Start a new thread in ${target.title} on a new worktree from ${worktree}? Say yes to confirm.\n\n` +
+                  'Nothing has been started. Ask the user the SPEAK line and wait. Only if they say yes out loud, ' +
+                  `call t3_thread_start again with exactly the same arguments plus confirm="${code}". ` +
+                  'If they say no or anything else, do not call it. The code expires in 5 minutes.',
+                state: 'confirm_worktree',
+              }
+            }
+            const pending = worktreeConfirms.get(confirm)
+            // Consumed before anything else can await, so a second call with
+            // the same code cannot also start a thread.
+            worktreeConfirms.delete(confirm)
+            if (!pending || pending.expires < now) {
+              throw new Error('That confirm code is unknown, used or expired. Ask the user again: call without confirm.')
+            }
+            if (pending.args !== key) {
+              throw new Error('That confirm code was given for a different start. Ask the user again: call without confirm.')
+            }
+            args.push('--worktree', worktree)
+            if (branch) args.push('--branch', branch)
+          }
+
+          args.push(checkId(target.id, 'project id'), '-')
+          const name = cleanTitle || say(message, 80)
+          const { stdout, ms, timedOut } = await runCli(args, {
+            stdin: message,
+            timeoutMs: cliBudget(startedAt),
+            onLate: logLate('t3_thread_start', { project: target.title, title: name }),
+          })
+          if (timedOut) {
+            return {
+              text:
+                '[t3 state=pending]\n' +
+                `SPEAK: T3 is slow right now, so "${name}" is still being started in ${target.title}. ` +
+                'Ask me to list the threads in a minute to see it.\n\n' +
+                'The start is still running and was not cut off. Do not call t3_thread_start again for it: ' +
+                `check with t3_thread_list project="${target.title}".`,
+              state: 'pending',
+              extra: { worktree: worktree !== undefined, cliMs: ms },
+            }
+          }
+          let threadId = ''
+          try {
+            const out = parseJson(stdout) as Record<string, unknown>
+            const nested = out.thread as Record<string, unknown> | undefined
+            threadId = String(out.threadId ?? nested?.threadId ?? out.id ?? '')
+          } catch {
+            // No id to report: a guessed one would point the follow-up at nothing.
+          }
+          return {
+            text:
+              `[t3 state=started${threadId ? ` thread=${threadId}` : ''}]\n` +
+              `SPEAK: Started "${name}" in ${target.title}${worktree ? ' on a new worktree' : ''}.\n\n` +
+              (threadId
+                ? `Check on it with t3_thread_show thread="${threadId}".`
+                : `T3 did not say the new thread's id. Find it with t3_thread_list project="${target.title}", ` +
+                  `or check on it with t3_thread_show thread="${name}".`),
+            state: 'started',
+            extra: { thread: threadId, worktree: worktree !== undefined, cliMs: ms },
+          }
+        },
+      )
+    },
+  )
+
+  server.registerTool(
+    't3_thread_send',
+    {
+      title: 'Send a message to a T3 Code thread',
+      description:
+        ROUTING_RULE +
+        'Send the user\'s message to a T3 Code thread, named by its title, and return at once. A busy ' +
+        'thread takes it as its next turn; nothing is interrupted. Check on it with t3_thread_show.',
+      inputSchema: {
+        thread: z.string().min(1).describe('Thread title (or id).'),
+        message: z.string().min(1).describe(VERBATIM),
+        project: z.string().optional().describe('Project name, to narrow the thread lookup.'),
+      },
+    },
+    async ({ thread, message, project }) => {
+      describeClientOnce(server)
+      return t3Call('t3_thread_send', { thread, project, message: brief(message) }, async startedAt => {
+        assertT3Writable()
+        const projectId = project ? (await resolveProject(project)).id : undefined
+        const target = await resolveThread(thread, projectId)
+        const busy = isBusy(target.status)
+        const { ms, timedOut } = await runCli(['thread', 'send', '--json', target.id, '-'], {
+          stdin: message,
+          timeoutMs: cliBudget(startedAt),
+          onLate: logLate('t3_thread_send', { thread: target.id }),
+        })
+        if (timedOut) {
+          return {
+            text:
+              `[t3 state=pending thread=${target.id}]\n` +
+              `SPEAK: T3 is slow right now; your message to ${target.title} is still on its way.\n\n` +
+              'The send is still running and was not cut off. Do not send it again: check with ' +
+              `t3_thread_show thread="${target.id}" in a minute.`,
+            state: 'pending',
+            extra: { thread: target.id, busy, cliMs: ms },
+          }
+        }
+        return {
+          text:
+            `[t3 state=sent thread=${target.id}]\n` +
+            `SPEAK: Sent to ${target.title}.${busy ? " It's busy, so it will pick this up next." : ''}\n\n` +
+            `Check on it with t3_thread_show thread="${target.id}".`,
+          state: 'sent',
+          extra: { thread: target.id, busy, cliMs: ms },
+        }
+      })
+    },
+  )
+
+  server.registerTool(
+    't3_thread_show',
+    {
+      title: 'Check on a T3 Code thread',
+      description:
+        'Say where a T3 Code thread stands: its status and its latest reply, spoken line first, with its ' +
+        'recent messages below for you.',
+      inputSchema: {
+        thread: z.string().min(1).describe('Thread title (or id).'),
+        project: z.string().optional().describe('Project name, to narrow the thread lookup.'),
+        messages: z.number().int().min(1).max(10).optional().describe('How many recent messages to include (default 3).'),
+      },
+    },
+    async ({ thread, project, messages }) => {
+      describeClientOnce(server)
+      return t3Call('t3_thread_show', { thread, project, messages }, async startedAt => {
+        const projectId = project ? (await resolveProject(project)).id : undefined
+        const target = await resolveThread(thread, projectId)
+        // The database answers in milliseconds; the CLI in 2-30 s. The CLI
+        // is only asked about an id the database does not know.
+        let name: string
+        let rawStatus: string | undefined
+        let status: string
+        let all: { role?: string; text?: string }[]
+        let source: string
+        if (target.known) {
+          name = target.known.title || target.title
+          rawStatus = target.known.status
+          status = statusWord(rawStatus, target.known.pendingRequests)
+          all = await readMessages(target.id, 50)
+          source = 'db'
+        } else {
+          const { stdout } = await runCli(['thread', 'show', '--messages', '50', '--json', target.id], {
+            timeoutMs: cliBudget(startedAt),
+          })
+          const out = parseJson(stdout) as {
+            thread?: { title?: string; status?: string; pendingRequestCount?: number }
+            messages?: { role?: string; text?: string }[]
+          }
+          const info = out.thread ?? {}
+          name = info.title || target.title
+          rawStatus = info.status
+          status = statusWord(info.status, info.pendingRequestCount ?? 0)
+          all = Array.isArray(out.messages) ? out.messages : []
+          source = 'cli'
+        }
+        const lastReply = [...all].reverse().find(m => m.role === 'assistant' && (m.text ?? '').trim())
+        const reply = lastReply
+          ? `Last reply: ${say(lastReply.text ?? '')}`
+          : all.length >= 50
+            ? 'No reply in its recent messages.'
+            : 'No reply yet.'
+        const shown = all
+          .slice(-(messages ?? 3))
+          .map(m => {
+            const body = (m.text ?? '').trim()
+            return `[${m.role ?? '?'}] ${body.length > 600 ? `${body.slice(0, 600)}…` : body}`
+          })
+        return {
+          text:
+            `[t3 state=shown status=${rawStatus ?? 'idle'} thread=${target.id}]\n` +
+            `SPEAK: ${name} ${status === 'needs an answer' ? 'needs an answer' : `is ${status}`}. ${reply}\n\n` +
+            (shown.length > 0 ? `Recent messages (for you, not to read aloud):\n${shown.join('\n\n')}` : 'No messages yet.'),
+          state: 'shown',
+          extra: { thread: target.id, status: rawStatus, source },
+        }
+      })
+    },
+  )
 }
