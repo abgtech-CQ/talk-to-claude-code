@@ -433,8 +433,9 @@ with full access, because T3 refuses an approval-required one on a full-access t
 archive gets one: `t3 auth session issue --ttl 2m` gives a two-minute owner session, which
 approves a full-access client through T3's OAuth flow for MCP clients (`/oauth/mcp/*`). The
 credential is revoked as soon as the archive settles (T3 would otherwise keep it for 30 days). A
-revoke that fails twice is logged as `t3_thread_archive.revoke_failed`, and named in the result too
-unless the archive was still pending when the call returned.
+revoke that fails twice is always logged as `t3_thread_archive.revoke_failed`. It is also named in
+the result when the call ends with a state (archived, already archived, busy or waiting), but not
+when the archive was still pending or the call failed with an error.
 An archive still running at the ceiling returns `state=pending` and is logged as
 `t3_thread_archive.late`. These OAuth payloads are T3 internals (checked against T3 0.1.15), so
 check archive after a T3 upgrade.
