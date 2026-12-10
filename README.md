@@ -208,6 +208,10 @@ HTTP mode binds `127.0.0.1:8787/mcp` by default and refuses to start without
 | `set_preferences` | Set periodic updates on/off, interval, and confirm-before-action |
 | `set_delay` | Shortcut for the update interval alone (5–15s) |
 | `rename_session` | Change a session's display name |
+| `t3_thread_list` | Names your open T3 Code threads, in one project or all of them |
+| `t3_thread_start` | Starts a T3 Code thread in a project (a worktree start needs a spoken yes) |
+| `t3_thread_send` | Sends a message to a T3 Code thread, named by its title |
+| `t3_thread_show` | A T3 Code thread's status and latest reply |
 
 Sessions are addressed by the name you gave them, the registry name, the session id (or a unique
 prefix), or the pid. Results use the name you gave: the registry only carries one derived from the
@@ -391,6 +395,37 @@ Two details worth knowing if you change this logic:
   it up. A poll issued in that window would otherwise report "finished" before
   any work started, so a 12s startup grace applies while no output has appeared
   yet. An older cursor is past the window and settles immediately.
+
+### T3 Code threads
+
+The `t3_thread_*` tools drive [T3 Code](https://t3.codes) threads on the same machine, by name:
+projects match by title or folder name, threads by title, and ids work too.
+
+- `t3_thread_list` names the open top-level threads in one `project`, or across every project
+  without one.
+- `t3_thread_start` starts a thread with the user's message and returns at once. With `worktree`
+  set (a base branch, tag or commit), the first call starts nothing: it returns a one-time code
+  and a question for the user. Only a second call with that code and the same arguments starts
+  the thread, so one misheard sentence cannot create a worktree. Codes last five minutes and work
+  once.
+- `t3_thread_send` sends to a thread. A busy thread takes it as its next turn.
+- `t3_thread_show` returns the thread's status and the first line of its latest reply as the
+  SPEAK line, with recent messages below it for the client.
+
+Reads (names, lists, show) come from T3's state database, opened read-only, and answer in well
+under a second. Writes (start, send) go through the T3 CLI, which talks to the running T3 server.
+The CLI takes anywhere from 2 to 30 seconds depending on load, so a write that is still running
+at the call's ceiling is left to finish rather than cut off: the call returns `state=pending`,
+and the outcome is logged as `t3_thread_start.late` or `t3_thread_send.late`. The message always
+travels on the CLI's stdin, never on a command line. `CLAUDE_REMOTE_MCP_READONLY=1` refuses start
+and send.
+
+| Variable | Default |
+|---|---|
+| `T3_CLI` | `~/.t3/bin/t3.cmd` on Windows, `~/.t3/bin/t3` elsewhere |
+| `T3CODE_HOME` | `~/.t3` |
+| `T3_STATE_DB` | `<T3CODE_HOME>/userdata/statev2.sqlite` |
+| `T3_CLI_TIMEOUT_MS` | none: a lower cap on how long a call waits for the CLI, for tests |
 
 ## Permissions
 

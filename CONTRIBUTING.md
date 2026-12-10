@@ -29,8 +29,9 @@ compatibility promise from upstream, so:
 
 ## Testing
 
-`npm test` builds and runs the checks that need no live session: `test-asks.mjs` and
-`check-relay.mjs`, which drives the real tools against a fake session in a temp directory. The
+`npm test` builds and runs the checks that need no live session: `test-asks.mjs`,
+`check-relay.mjs`, which drives the real tools against a fake session in a temp directory, and
+`check-t3.mjs`, which drives the T3 tools against a fake T3 CLI and a temp state database. The
 rest of the interesting behaviour is integration; these scripts drive a real server against real
 sessions:
 
@@ -54,6 +55,7 @@ is treated as nested, session persistence is disabled, and it never registers a 
 | `e2e-http.mjs` | Streamable HTTP, including the auth rejection paths. |
 | `test-asks.mjs` | Unit test: detecting a session that stopped to ask a question. |
 | `check-relay.mjs` | Against a fake session: `get_reply` returns on the first new step, no chaining wording, and `ask`/`send_message` deliver every send at once, with no refusal or dedup. Run with `npm test`. |
+| `check-t3.mjs` | Against a fake T3 CLI and state database: name lookup, reads from the database, the message only on stdin, the two-step worktree confirm, a slow write returning pending without being cut off, read-only refusals and logging. Run with `npm test`. |
 | `serve-tailscale.sh` | Server behind Tailscale Funnel: a stable hostname, so a connector survives restarts. |
 | `serve-public.sh` | Same, through a Cloudflare quick tunnel — no account needed, but a throwaway URL. |
 | `tunnel-openai.sh` | Sets up OpenAI's Secure MCP Tunnel against a stdio server. |
