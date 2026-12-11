@@ -208,10 +208,11 @@ HTTP mode binds `127.0.0.1:8787/mcp` by default and refuses to start without
 | `set_preferences` | Set periodic updates on/off, interval, and confirm-before-action |
 | `set_delay` | Shortcut for the update interval alone (5–15s) |
 | `rename_session` | Change a session's display name |
-| `t3_thread_list` | Names your open T3 Code threads, in one project or all of them |
+| `t3_thread_list` | Names your open T3 Code threads, in one project or all of them (settled ones are left out) |
 | `t3_thread_start` | Starts a T3 Code thread in a project (a worktree start needs a spoken yes) |
 | `t3_thread_send` | Sends a message to a T3 Code thread, named by its title |
 | `t3_thread_show` | A T3 Code thread's status and latest reply |
+| `t3_thread_settle` | Settles a T3 Code thread once its job is done, so it leaves the list (refuses a busy one) |
 
 Sessions are addressed by the name you gave them, the registry name, the session id (or a unique
 prefix), or the pid. Results use the name you gave: the registry only carries one derived from the
@@ -402,7 +403,7 @@ The `t3_thread_*` tools drive [T3 Code](https://t3.codes) threads on the same ma
 projects match by title or folder name, threads by title, and ids work too.
 
 - `t3_thread_list` names the open top-level threads in one `project`, or across every project
-  without one.
+  without one. Settled and deleted threads are left out.
 - `t3_thread_start` starts a thread with the user's message and returns at once. With `worktree`
   set (a base branch, tag or commit), the first call starts nothing: it returns a one-time code
   and a question for the user. Only a second call with that code and identical arguments starts
@@ -412,20 +413,38 @@ projects match by title or folder name, threads by title, and ids work too.
 - `t3_thread_send` sends to a thread. A busy thread takes it as its next turn.
 - `t3_thread_show` returns the thread's status and the first line of its latest reply as the
   SPEAK line, with recent messages below it for the client.
+- `t3_thread_settle` settles a thread once its job is done, so it leaves the list. The assistant is told to use it only
+  after `t3_thread_show` shows the thread's job is done. It refuses a thread that is working,
+  queued or waiting on an answer, and changes nothing then: first from the database, then from
+  T3's live state, read just before settling.
 
 Reads (names, lists, show) come from T3's state database, opened read-only, and answer in well
 under a second. Writes (start, send) go through the T3 CLI, which talks to the running T3 server.
 The CLI was measured at 13 to 32 seconds per call under load, so a write that is still running
 at the call's ceiling is left to finish rather than cut off: the call returns `state=pending`,
 and the outcome is logged as `t3_thread_start.late` or `t3_thread_send.late`. The message always
-travels on the CLI's stdin, never on a command line. `CLAUDE_REMOTE_MCP_READONLY=1` refuses start
-and send.
+travels on the CLI's stdin, never on a command line. `CLAUDE_REMOTE_MCP_READONLY=1` refuses start,
+send and settle.
+
+Settling has no T3 CLI command, so it goes through T3's own MCP endpoint (`/mcp` on the running
+server, the endpoint the CLI itself uses for `thread send`) and calls T3's `t3_thread_organize`
+tool with `action: "archive"`. That endpoint needs an MCP client credential with full access,
+because T3 refuses an approval-required one on a full-access thread. Each settle gets one:
+`t3 auth session issue --ttl 2m` gives a two-minute owner session, which approves a full-access
+client through T3's OAuth flow for MCP clients (`/oauth/mcp/*`). The credential is revoked as soon
+as the settle finishes (T3 would otherwise keep it for 30 days). A revoke that fails twice is
+always logged as `t3_thread_settle.revoke_failed`. It is also named in the result when the call
+ends with a state (settled, already settled, busy or waiting), but not when the settle was still
+pending or the call failed with an error. A settle still running at the ceiling returns
+`state=pending` and is logged as `t3_thread_settle.late`. These OAuth payloads are T3 internals
+(checked against T3 0.1.15), so check settling after a T3 upgrade.
 
 | Variable | Default |
 |---|---|
 | `T3_CLI` | `~/.t3/bin/t3.cmd` on Windows, `~/.t3/bin/t3` elsewhere |
 | `T3CODE_HOME` | `~/.t3` |
 | `T3_STATE_DB` | `<T3CODE_HOME>/userdata/statev2.sqlite` |
+| `T3_ORIGIN` | `origin` in `<T3CODE_HOME>/userdata/server-runtime.json`: the running T3 server |
 | `T3_CLI_TIMEOUT_MS` | none: a lower cap on how long a call waits for the CLI, for tests |
 
 ## Permissions

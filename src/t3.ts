@@ -1,6 +1,10 @@
 import { spawn } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 
 /**
  * Access to T3 Code threads, for driving them by voice.
@@ -19,19 +23,41 @@ import path from 'node:path'
  * so list would include settled or child threads and show would say there is
  * no reply yet, with no error. Check those keys after a T3 upgrade.
  *
+ * Settling a thread has no CLI command. It goes through T3's own MCP endpoint,
+ * the way the CLI itself sends messages: see `settleThread`.
+ *
  *   T3_CLI        the CLI to run (default ~/.t3/bin/t3.cmd on Windows)
  *   T3CODE_HOME   T3's data directory (default ~/.t3)
  *   T3_STATE_DB   the state database (default <T3CODE_HOME>/userdata/statev2.sqlite)
+ *   T3_ORIGIN     the running T3 server (default: `origin` in <T3CODE_HOME>/userdata/server-runtime.json)
  */
 
 export function t3Cli(): string {
   return process.env.T3_CLI ?? path.join(os.homedir(), '.t3', 'bin', process.platform === 'win32' ? 't3.cmd' : 't3')
 }
 
+function t3Home(): string {
+  return process.env.T3CODE_HOME ?? path.join(os.homedir(), '.t3')
+}
+
 export function t3StateDb(): string {
   if (process.env.T3_STATE_DB) return process.env.T3_STATE_DB
-  const home = process.env.T3CODE_HOME ?? path.join(os.homedir(), '.t3')
-  return path.join(home, 'userdata', 'statev2.sqlite')
+  return path.join(t3Home(), 'userdata', 'statev2.sqlite')
+}
+
+/** The running T3 server's address, as the CLI finds it. */
+export function t3Origin(): string {
+  if (process.env.T3_ORIGIN) return process.env.T3_ORIGIN.replace(/\/+$/, '')
+  let origin: unknown
+  try {
+    origin = (JSON.parse(readFileSync(path.join(t3Home(), 'userdata', 'server-runtime.json'), 'utf8')) as { origin?: unknown }).origin
+  } catch {
+    origin = undefined
+  }
+  if (typeof origin !== 'string' || !/^https?:\/\//.test(origin)) {
+    throw new Error('T3 Code does not seem to be running (it has not written its server address), so nothing was settled.')
+  }
+  return origin.replace(/\/+$/, '')
 }
 
 /**
@@ -438,6 +464,257 @@ export async function resolveThread(ref: string, projectId?: string): Promise<Re
     )
   }
   throw new Error(`No open T3 thread is called "${ref}"${projectId ? ' in that project' : ''}.`)
+}
+
+// ---------------------------------------------------------------------------
+// Settling, through T3's MCP endpoint.
+//
+// The CLI (v0.1.15) has no command for it. T3's own MCP tool
+// `t3_thread_organize` does it (action "archive"), on the running server's
+// `/mcp`, which the CLI itself uses for `thread send`. That endpoint takes only
+// MCP client credentials. One minted with `auth session issue --subject
+// mcp-client` is capped at approval-required, and T3 refuses it on a
+// full-access thread (runtime_mode_escalation_denied). So each settle gets a
+// full-access credential through T3's OAuth flow for MCP clients, approved by
+// a two-minute owner session from the CLI, and revokes it afterwards. T3 gives
+// that credential 30 days, so the revoke is what keeps it from outliving the
+// call. These payload shapes are T3 internals: check them after a T3 upgrade.
+
+const REDIRECT_URI = 'http://127.0.0.1/talk-to-claude-code/callback'
+
+/** The OAuth client registered with each T3 server, by origin. A public client id, not a credential. */
+const clientIds = new Map<string, string>()
+
+export type SettleOutcome = 'settled' | 'pending' | 'busy' | 'waiting' | 'already'
+
+export interface SettleResult {
+  outcome: SettleOutcome
+  /** The title T3 gave, when it was read. */
+  title?: string
+  status?: string
+  /** Set when the credential could not be revoked. */
+  revokeError?: string
+}
+
+interface LiveThread {
+  title?: string
+  status?: string
+  activeRunId?: string | null
+  pendingRequestCount?: number
+  archived?: boolean
+}
+
+function t3Message(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    const said = parsed.message ?? parsed.error_description ?? parsed.error
+    if (typeof said === 'string' && said) return said
+  } catch {
+    // Not JSON: use the text.
+  }
+  return body.trim().slice(0, 200) || 'no reason given'
+}
+
+async function post(
+  url: string,
+  body: { json?: unknown; form?: Record<string, string> },
+  bearer: string | undefined,
+  timeoutMs: number,
+): Promise<Record<string, unknown>> {
+  const headers: Record<string, string> = {
+    'content-type': body.form ? 'application/x-www-form-urlencoded' : 'application/json',
+  }
+  if (bearer) headers.authorization = `Bearer ${bearer}`
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: body.form ? new URLSearchParams(body.form).toString() : JSON.stringify(body.json),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+  } catch (err) {
+    throw new Error(`Could not reach T3 Code at ${new URL(url).origin}: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  const text = await res.text()
+  if (!res.ok) throw new Error(`T3 refused ${new URL(url).pathname} (${res.status}): ${t3Message(text)}`)
+  try {
+    return JSON.parse(text) as Record<string, unknown>
+  } catch {
+    return {}
+  }
+}
+
+/** A full-access MCP client credential for `origin`, approved by the `approver` session. */
+async function mcpCredential(origin: string, approver: string, left: () => number): Promise<string> {
+  let clientId = clientIds.get(origin)
+  if (!clientId) {
+    const registered = await post(
+      `${origin}/oauth/mcp/register`,
+      { json: { client_name: 'talk-to-claude-code', redirect_uris: [REDIRECT_URI], token_endpoint_auth_method: 'none' } },
+      undefined,
+      left(),
+    )
+    if (typeof registered.client_id !== 'string') throw new Error('T3 did not register the settle client.')
+    clientId = registered.client_id
+  }
+  const verifier = randomBytes(32).toString('base64url')
+  const authorization = {
+    response_type: 'code',
+    client_id: clientId,
+    redirect_uri: REDIRECT_URI,
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+    code_challenge_method: 'S256',
+    state: randomBytes(8).toString('hex'),
+    resource: `${origin}/mcp`,
+  }
+  let approval: Record<string, unknown>
+  try {
+    approval = await post(`${origin}/oauth/mcp/approval`, { json: authorization }, approver, left())
+  } catch (err) {
+    clientIds.delete(origin) // A restarted T3 may not know the client any more; register afresh next time.
+    throw err
+  }
+  clientIds.set(origin, clientId)
+  const decision = await post(
+    `${origin}/oauth/mcp/decision`,
+    { json: { authorization, decision: { _tag: 'browser-session', access: 'full-access', csrfToken: approval.csrfToken } } },
+    approver,
+    left(),
+  )
+  const code = typeof decision.redirectTo === 'string' ? new URL(decision.redirectTo).searchParams.get('code') : null
+  if (!code) throw new Error('T3 did not approve the settle sign-in.')
+  const token = await post(
+    `${origin}/oauth/mcp/token`,
+    {
+      form: {
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: REDIRECT_URI,
+        client_id: clientId,
+        code_verifier: verifier,
+        resource: `${origin}/mcp`,
+      },
+    },
+    undefined,
+    left(),
+  )
+  if (typeof token.access_token !== 'string' || !token.access_token) throw new Error('T3 issued no settle credential.')
+  return token.access_token
+}
+
+/** Call one of T3's MCP tools; T3's own message on failure. */
+async function callT3(client: Client, name: string, args: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
+  const res = await client.callTool({ name, arguments: args }, undefined, { timeout: timeoutMs })
+  const content = Array.isArray(res.content) ? (res.content as { type?: string; text?: string }[]) : []
+  const text = content.find(c => c.type === 'text')?.text ?? ''
+  if (res.isError) throw new Error(`T3 said: ${t3Message(text)}`)
+  if (res.structuredContent && typeof res.structuredContent === 'object') return res.structuredContent as Record<string, unknown>
+  try {
+    return JSON.parse(text) as Record<string, unknown>
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Settle one thread in T3, unless T3 says it is working or waiting on the
+ * user. Its live state is read on the same connection just before settling:
+ * T3 has no conditional form of the organize call, so that gap is the only window.
+ *
+ * After `timeoutMs` a settle already sent is left to finish, like a CLI
+ * write: the result is `pending` and `onLate` gets the real outcome. The
+ * credential is revoked once the settle finishes; a revoke that fails twice
+ * goes to `onRevokeError` and into the result.
+ */
+export async function settleThread(
+  threadId: string,
+  options: { timeoutMs: number; onLate: (outcome: LateOutcome) => void; onRevokeError: (error: string) => void },
+): Promise<SettleResult> {
+  const deadline = Date.now() + options.timeoutMs
+  const left = () => Math.max(1_000, deadline - Date.now())
+  const origin = t3Origin()
+  const { stdout } = await runCli(
+    ['auth', 'session', 'issue', '--ttl', '2m', '--label', 'talk-to-claude-code settle', '--json'],
+    { timeoutMs: options.timeoutMs },
+  )
+  const approver = (parseJson(stdout) as { token?: unknown }).token
+  if (typeof approver !== 'string' || !approver) throw new Error('T3 issued no session, so nothing was settled.')
+  const credential = await mcpCredential(origin, approver, left)
+
+  const client = new Client({ name: 'talk-to-claude-code', version: '1.0.0' })
+  const release = async (): Promise<string | undefined> => {
+    await client.close().catch(() => {})
+    let error: string | undefined
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await post(`${origin}/oauth/mcp/revoke`, { form: { token: credential } }, undefined, 5_000)
+        return undefined
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err)
+      }
+    }
+    try {
+      options.onRevokeError(error!)
+    } catch {
+      // Reporting must never throw over the settle's own outcome.
+    }
+    return error
+  }
+
+  let detached = false
+  let result: SettleResult | undefined
+  try {
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${credential}` } },
+      }),
+    )
+    const read = await callT3(client, 't3_thread_read', { threadId, limit: 1 }, left())
+    if (!read.thread || typeof read.thread !== 'object') {
+      throw new Error("T3 did not report the thread's state, so nothing was settled.")
+    }
+    const thread = read.thread as LiveThread
+    const title = typeof thread.title === 'string' && thread.title ? thread.title : undefined
+    if (thread.archived) {
+      result = { outcome: 'already', title }
+    } else if ((thread.pendingRequestCount ?? 0) > 0) {
+      result = { outcome: 'waiting', title }
+    } else if (thread.activeRunId || isBusy(thread.status) || thread.status === 'starting') {
+      result = { outcome: 'busy', title, status: thread.status }
+    } else {
+      const startedAt = Date.now()
+      const settling = callT3(client, 't3_thread_organize', { threadId, action: 'archive' }, DETACHED_LIMIT_MS)
+      let timer: NodeJS.Timeout | undefined
+      const late = new Promise<'late'>(resolve => (timer = setTimeout(() => resolve('late'), left())))
+      const first = await Promise.race([settling.then(() => 'done' as const), late]).finally(() => clearTimeout(timer))
+      if (first === 'late') {
+        detached = true
+        void settling
+          .then(
+            () => ({ ok: true, stdout: '', ms: Date.now() - startedAt }) as LateOutcome,
+            (err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), ms: Date.now() - startedAt }) as LateOutcome,
+          )
+          .then(async outcome => {
+            await release()
+            try {
+              options.onLate(outcome)
+            } catch {
+              // Reporting a late outcome must never throw into the event loop.
+            }
+          })
+        result = { outcome: 'pending', title }
+      } else {
+        result = { outcome: 'settled', title }
+      }
+    }
+  } finally {
+    if (!detached) {
+      const revokeError = await release()
+      if (revokeError && result) result = { ...result, revokeError }
+    }
+  }
+  return result!
 }
 
 // ---------------------------------------------------------------------------
