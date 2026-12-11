@@ -216,6 +216,8 @@ HTTP mode binds `127.0.0.1:8787/mcp` by default and refuses to start without
 | `read_file` | Reads one text file under the files root (`C:\git` by default), with line numbers |
 | `list_files` | Lists a folder under the files root, optionally recursive and filtered by a glob |
 | `search_files` | Searches text files under the files root for a regex or plain text, as `path:line:text` |
+| `write_file` | Creates, overwrites or appends to one text file in the tracking folder, and nowhere else |
+| `delete_file` | Deletes one file in the tracking folder; never a folder, never anything else |
 
 Sessions are addressed by the name you gave them, the registry name, the session id (or a unique
 prefix), or the pid. Results use the name you gave: the registry only carries one derived from the
@@ -488,10 +490,49 @@ point `TTCC_FILES_ROOT` at a narrower folder.
 |---|---|
 | `TTCC_FILES_ROOT` | `C:\git`: the only folder the file tools can read |
 
+### Tracking folder
+
+`write_file` and `delete_file` are the only tools that change files, and they are locked to one
+folder, the **tracking folder**: `C:\git\AgenticBizGenerator\tracking` by default, or the folder named
+by `TTCC_TRACKING_ROOT`. Its real path is resolved once at startup; if the folder does not exist
+then, both tools answer that it is not available and the rest of the server runs as usual.
+
+- `write_file` takes `path`, `content` and an optional `mode`: `overwrite` (the default) writes a
+  temp file next to the target and renames it over the target, so the file is never half written;
+  `append` adds to the end, creating the file if needed; `create_only` refuses when the file exists.
+  Missing subfolders inside the tracking folder are created.
+- `delete_file` deletes one regular file. It refuses folders and the tracking folder itself.
+- Limits: at most 1 MB of UTF-8 per call, an append may not make a file larger than 10 MB, and
+  content with a NUL character is refused (text only). Calls run one at a time.
+
+One guard checks every path both tools touch:
+
+- The lexical checks are the ones the read tools use: UNC and device paths (`\\server\share`,
+  `//server`, `\\?\`, `\\.\`), other drives, absolute paths elsewhere (including other folders under
+  the files root), `../` escapes, drive-relative paths and alternate data streams are refused
+  before the disk is touched. A sibling such as `tracking-other` is not inside `tracking`.
+- Nothing is written or deleted through a link. Every existing folder between the tracking folder
+  and the target, and the target itself, is checked with `lstat`, and a symlink or junction is
+  refused even when it points back inside. The native realpath of the deepest existing part must
+  be that same path. Appending to a file with a second name (a hard link) is refused too.
+- Missing folders are created one at a time and checked again after each; the folder is checked
+  again right before the rename or delete.
+- Refusals name only what was asked for and the tracking folder, never anything outside it.
+
+Because the tracking folder is under the files root by default, `read_file`, `list_files` and
+`search_files` can read what these tools write.
+
+| Variable | Default |
+|---|---|
+| `TTCC_TRACKING_ROOT` | `C:\git\AgenticBizGenerator\tracking`: the only folder `write_file` and `delete_file` can change |
+
 ## Permissions
 
 Reads are always allowed, including the file tools, which only ever read under the files root
-(see [Project files](#project-files)). Writes are conservative by default and configurable by environment:
+(see [Project files](#project-files)). `write_file` and `delete_file` have no target session, so the
+session lists below do not apply to them: they are open to any client that holds the connector's
+token, they can only touch the tracking folder (see [Tracking folder](#tracking-folder)), and
+`CLAUDE_REMOTE_MCP_READONLY=1` turns them off. Writes are conservative by default and configurable by environment:
 
 | Variable | Effect |
 |---|---|

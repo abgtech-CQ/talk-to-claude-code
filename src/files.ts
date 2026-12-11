@@ -68,15 +68,12 @@ export interface Inside {
 
 const toRel = (root: string, real: string) => path.relative(root, real).split(path.sep).join('/') || '.'
 
-/** The one guard. Throws a plain error for anything not under the files root. */
-export async function resolveInside(input: string | undefined): Promise<Inside> {
-  const root = await filesRoot()
-  const raw = input || '.'
-  const outside = () => new Error(`"${raw}" is outside the files root (${root}). Only files under it can be read.`)
-  // One answer whether the path is missing, unreadable or a link leading out,
-  // so a link inside the root cannot be used to probe what exists outside it.
-  const unavailable = () => new Error(`"${raw}" is not a file or folder under the files root.`)
-
+/**
+ * The lexical stage every path guard starts with; it never touches the disk.
+ * Returns the absolute path `raw` names under the real `root` (configured as
+ * `label`), or throws `outside()`.
+ */
+export function lexicalCandidate(raw: string, root: string, label: string, outside: () => Error): string {
   if (raw.includes('\0')) throw new Error('That path is not valid.')
   // UNC shares, \\?\ and \\.\ device paths, //server: refused before the disk is touched.
   if (/^[\\/]{2}/.test(raw)) throw outside()
@@ -86,10 +83,23 @@ export async function resolveInside(input: string | undefined): Promise<Inside> 
   let candidate = path.resolve(root, raw)
   // When the configured root is itself a link, an absolute path under its
   // configured name means the same place under the real root.
-  if (!isInside(candidate, root, true) && isInside(candidate, ROOT_LABEL, true)) {
-    candidate = path.join(root, path.relative(ROOT_LABEL, candidate))
+  if (!isInside(candidate, root, true) && isInside(candidate, label, true)) {
+    candidate = path.join(root, path.relative(label, candidate))
   }
   if (!isInside(candidate, root, true)) throw outside()
+  return candidate
+}
+
+/** The one guard. Throws a plain error for anything not under the files root. */
+export async function resolveInside(input: string | undefined): Promise<Inside> {
+  const root = await filesRoot()
+  const raw = input || '.'
+  const outside = () => new Error(`"${raw}" is outside the files root (${root}). Only files under it can be read.`)
+  // One answer whether the path is missing, unreadable or a link leading out,
+  // so a link inside the root cannot be used to probe what exists outside it.
+  const unavailable = () => new Error(`"${raw}" is not a file or folder under the files root.`)
+
+  const candidate = lexicalCandidate(raw, root, ROOT_LABEL, outside)
 
   let real: string
   try {
