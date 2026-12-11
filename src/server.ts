@@ -16,7 +16,7 @@ import {
 } from './transcript.js'
 import { brief, logCall } from './log.js'
 import {
-  archiveThread,
+  settleThread,
   checkId,
   isBusy,
   listThreads,
@@ -712,7 +712,7 @@ export function createServer(): McpServer {
         'T3 Code threads: the user also works in T3 Code. t3_thread_list names their threads (one project, ' +
         'or all), t3_thread_start starts a new thread in a project, t3_thread_send sends a message to a ' +
         'thread, and t3_thread_show is how you check on one: its status and its latest reply. ' +
-        't3_thread_archive archives a finished thread so it leaves the list: use it only after ' +
+        't3_thread_settle settles a thread once its job is done, so it leaves the list: use it only after ' +
         't3_thread_show shows the thread is done and its job is really complete; it leaves a thread that ' +
         'is working or waiting on an answer as it is. Refer to projects and threads by name. A start in a new worktree needs the user\'s spoken yes: the first ' +
         'call only asks, and you call again with its code once they say yes.\n\n' +
@@ -1244,7 +1244,7 @@ const logLate = (tool: string, detail: Record<string, unknown>) => (outcome: Lat
 
 function assertT3Writable(): void {
   if (isReadOnly()) {
-    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). No T3 thread can be started, messaged or archived.')
+    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). No T3 thread can be started, messaged or settled.')
   }
 }
 
@@ -1282,7 +1282,7 @@ function registerT3Tools(server: McpServer): void {
     {
       title: 'List T3 Code threads',
       description:
-        "Name the user's open T3 Code threads, newest first, with what each is doing. Archived threads are " +
+        "Name the user's open T3 Code threads, newest first, with what each is doing. Settled threads are " +
         'left out. Give a project name for one project; leave it out for every project.',
       inputSchema: {
         project: z.string().optional().describe('Project name (or folder name). Omit for all projects.'),
@@ -1319,7 +1319,7 @@ function registerT3Tools(server: McpServer): void {
             `SPEAK: ${plural(rows.length, 'open thread')} ${scope}: ${spoken}${more}.\n\n` +
             `${lines.join('\n')}\n\n` +
             '(For you, not to read aloud. Check on one with t3_thread_show; message one with t3_thread_send; ' +
-              'archive a finished one with t3_thread_archive.)',
+              'settle one whose job is done with t3_thread_settle.)',
           state: 'listed',
           extra: { count: rows.length, scope: target ? 'project' : 'all' },
         }
@@ -1567,11 +1567,11 @@ function registerT3Tools(server: McpServer): void {
   )
 
   server.registerTool(
-    't3_thread_archive',
+    't3_thread_settle',
     {
-      title: 'Archive a finished T3 Code thread',
+      title: 'Settle a T3 Code thread once its job is done',
       description:
-        'Archive a finished T3 Code thread, named by its title, so it no longer appears in t3_thread_list. ' +
+        'Settle a T3 Code thread once its job is done, named by its title, so it no longer appears in t3_thread_list. ' +
         'Use it only after t3_thread_show shows the thread is done and its job is really complete. A thread ' +
         'that is working, queued or waiting on an answer is left as it is, and nothing changes.',
       inputSchema: {
@@ -1581,7 +1581,7 @@ function registerT3Tools(server: McpServer): void {
     },
     async ({ thread, project }) => {
       describeClientOnce(server)
-      return t3Call('t3_thread_archive', { thread, project }, async startedAt => {
+      return t3Call('t3_thread_settle', { thread, project }, async startedAt => {
         assertT3Writable()
         const projectId = project ? (await resolveProject(project)).id : undefined
         const target = await resolveThread(thread, projectId)
@@ -1595,28 +1595,28 @@ function registerT3Tools(server: McpServer): void {
           text:
             `[t3 state=${state} thread=${target.id}]\n` +
             `SPEAK: ${name} ${why}, so I left it as it is.\n\n` +
-            `Nothing was archived. Check on it with t3_thread_show and archive it once it is done.${note}`,
+            `Nothing was settled. Check on it with t3_thread_show and settle it once it is done.${note}`,
           state,
           extra: { thread: target.id, ...extra },
         })
         // The database answers in milliseconds: refuse what it already shows
         // busy before spending a CLI call. T3's live state is checked again
-        // just before the archive.
+        // just before settling.
         if (target.known && target.known.pendingRequests > 0) {
           return leftAlone(target.title, 'is waiting on an answer from you', 'waiting', { source: 'db' })
         }
         if (target.known && isBusy(target.known.status)) {
           return leftAlone(target.title, 'is still working', 'busy', { status: target.known.status, source: 'db' })
         }
-        const result = await archiveThread(target.id, {
+        const result = await settleThread(target.id, {
           timeoutMs: cliBudget(startedAt),
-          onLate: logLate('t3_thread_archive', { thread: target.id }),
-          onRevokeError: error => logCall('t3_thread_archive.revoke_failed', { thread: target.id, error: brief(error, 300) }),
+          onLate: logLate('t3_thread_settle', { thread: target.id }),
+          onRevokeError: error => logCall('t3_thread_settle.revoke_failed', { thread: target.id, error: brief(error, 300) }),
         })
         const name = target.known ? target.title : (result.title ?? target.title)
         const revokeNote = result.revokeError
           ? `\n\nNote: the one-time T3 sign-in used for this could not be revoked (${brief(result.revokeError, 200)}). ` +
-            'It is logged as t3_thread_archive.revoke_failed.'
+            'It is logged as t3_thread_settle.revoke_failed.'
           : ''
         const extra = { thread: target.id, ...(result.revokeError ? { revokeFailed: true } : {}) }
         switch (result.outcome) {
@@ -1626,27 +1626,27 @@ function registerT3Tools(server: McpServer): void {
             return leftAlone(name, 'is still working', 'busy', { ...extra, status: result.status, source: 't3' }, revokeNote)
           case 'already':
             return {
-              text: `[t3 state=already_archived thread=${target.id}]\nSPEAK: ${name} is already archived.${revokeNote}`,
-              state: 'already_archived',
+              text: `[t3 state=already_settled thread=${target.id}]\nSPEAK: ${name} is already settled.${revokeNote}`,
+              state: 'already_settled',
               extra,
             }
           case 'pending':
             return {
               text:
                 `[t3 state=pending thread=${target.id}]\n` +
-                `SPEAK: T3 is slow right now; ${name} is still being archived.\n\n` +
-                'The archive is still running and was not cut off. Do not archive it again: check with ' +
-                't3_thread_list in a minute; once it is archived it is no longer listed.',
+                `SPEAK: T3 is slow right now; ${name} is still being settled.\n\n` +
+                'Settling is still running and was not cut off. Do not settle it again: check with ' +
+                't3_thread_list in a minute; once it is settled it is no longer listed.',
               state: 'pending',
               extra,
             }
-          case 'archived':
+          case 'settled':
             return {
               text:
-                `[t3 state=archived thread=${target.id}]\n` +
-                `SPEAK: Archived ${name}.\n\n` +
+                `[t3 state=settled thread=${target.id}]\n` +
+                `SPEAK: Settled ${name}.\n\n` +
                 `It no longer appears in t3_thread_list.${revokeNote}`,
-              state: 'archived',
+              state: 'settled',
               extra,
             }
         }

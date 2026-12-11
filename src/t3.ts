@@ -23,8 +23,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
  * so list would include settled or child threads and show would say there is
  * no reply yet, with no error. Check those keys after a T3 upgrade.
  *
- * Archiving has no CLI command. It goes through T3's own MCP endpoint, the way
- * the CLI itself sends messages: see `archiveThread`.
+ * Settling a thread has no CLI command. It goes through T3's own MCP endpoint,
+ * the way the CLI itself sends messages: see `settleThread`.
  *
  *   T3_CLI        the CLI to run (default ~/.t3/bin/t3.cmd on Windows)
  *   T3CODE_HOME   T3's data directory (default ~/.t3)
@@ -55,7 +55,7 @@ export function t3Origin(): string {
     origin = undefined
   }
   if (typeof origin !== 'string' || !/^https?:\/\//.test(origin)) {
-    throw new Error('T3 Code does not seem to be running (it has not written its server address), so nothing was archived.')
+    throw new Error('T3 Code does not seem to be running (it has not written its server address), so nothing was settled.')
   }
   return origin.replace(/\/+$/, '')
 }
@@ -467,14 +467,14 @@ export async function resolveThread(ref: string, projectId?: string): Promise<Re
 }
 
 // ---------------------------------------------------------------------------
-// Archiving, through T3's MCP endpoint.
+// Settling, through T3's MCP endpoint.
 //
-// The CLI (v0.1.15) has no archive command. T3's own MCP tool
+// The CLI (v0.1.15) has no command for it. T3's own MCP tool
 // `t3_thread_organize` does it (action "archive"), on the running server's
 // `/mcp`, which the CLI itself uses for `thread send`. That endpoint takes only
 // MCP client credentials. One minted with `auth session issue --subject
 // mcp-client` is capped at approval-required, and T3 refuses it on a
-// full-access thread (runtime_mode_escalation_denied). So each archive gets a
+// full-access thread (runtime_mode_escalation_denied). So each settle gets a
 // full-access credential through T3's OAuth flow for MCP clients, approved by
 // a two-minute owner session from the CLI, and revokes it afterwards. T3 gives
 // that credential 30 days, so the revoke is what keeps it from outliving the
@@ -485,10 +485,10 @@ const REDIRECT_URI = 'http://127.0.0.1/talk-to-claude-code/callback'
 /** The OAuth client registered with each T3 server, by origin. A public client id, not a credential. */
 const clientIds = new Map<string, string>()
 
-export type ArchiveOutcome = 'archived' | 'pending' | 'busy' | 'waiting' | 'already'
+export type SettleOutcome = 'settled' | 'pending' | 'busy' | 'waiting' | 'already'
 
-export interface ArchiveResult {
-  outcome: ArchiveOutcome
+export interface SettleResult {
+  outcome: SettleOutcome
   /** The title T3 gave, when it was read. */
   title?: string
   status?: string
@@ -555,7 +555,7 @@ async function mcpCredential(origin: string, approver: string, left: () => numbe
       undefined,
       left(),
     )
-    if (typeof registered.client_id !== 'string') throw new Error('T3 did not register the archive client.')
+    if (typeof registered.client_id !== 'string') throw new Error('T3 did not register the settle client.')
     clientId = registered.client_id
   }
   const verifier = randomBytes(32).toString('base64url')
@@ -583,7 +583,7 @@ async function mcpCredential(origin: string, approver: string, left: () => numbe
     left(),
   )
   const code = typeof decision.redirectTo === 'string' ? new URL(decision.redirectTo).searchParams.get('code') : null
-  if (!code) throw new Error('T3 did not approve the archive sign-in.')
+  if (!code) throw new Error('T3 did not approve the settle sign-in.')
   const token = await post(
     `${origin}/oauth/mcp/token`,
     {
@@ -599,7 +599,7 @@ async function mcpCredential(origin: string, approver: string, left: () => numbe
     undefined,
     left(),
   )
-  if (typeof token.access_token !== 'string' || !token.access_token) throw new Error('T3 issued no archive credential.')
+  if (typeof token.access_token !== 'string' || !token.access_token) throw new Error('T3 issued no settle credential.')
   return token.access_token
 }
 
@@ -618,28 +618,28 @@ async function callT3(client: Client, name: string, args: Record<string, unknown
 }
 
 /**
- * Archive one thread in T3, unless T3 says it is working or waiting on the
- * user. Its live state is read on the same connection just before the archive:
- * T3 has no conditional archive, so that gap is the only window.
+ * Settle one thread in T3, unless T3 says it is working or waiting on the
+ * user. Its live state is read on the same connection just before settling:
+ * T3 has no conditional form of the organize call, so that gap is the only window.
  *
- * After `timeoutMs` an archive already sent is left to finish, like a CLI
+ * After `timeoutMs` a settle already sent is left to finish, like a CLI
  * write: the result is `pending` and `onLate` gets the real outcome. The
- * credential is revoked once the archive settles; a revoke that fails twice
+ * credential is revoked once the settle finishes; a revoke that fails twice
  * goes to `onRevokeError` and into the result.
  */
-export async function archiveThread(
+export async function settleThread(
   threadId: string,
   options: { timeoutMs: number; onLate: (outcome: LateOutcome) => void; onRevokeError: (error: string) => void },
-): Promise<ArchiveResult> {
+): Promise<SettleResult> {
   const deadline = Date.now() + options.timeoutMs
   const left = () => Math.max(1_000, deadline - Date.now())
   const origin = t3Origin()
   const { stdout } = await runCli(
-    ['auth', 'session', 'issue', '--ttl', '2m', '--label', 'talk-to-claude-code archive', '--json'],
+    ['auth', 'session', 'issue', '--ttl', '2m', '--label', 'talk-to-claude-code settle', '--json'],
     { timeoutMs: options.timeoutMs },
   )
   const approver = (parseJson(stdout) as { token?: unknown }).token
-  if (typeof approver !== 'string' || !approver) throw new Error('T3 issued no session, so nothing was archived.')
+  if (typeof approver !== 'string' || !approver) throw new Error('T3 issued no session, so nothing was settled.')
   const credential = await mcpCredential(origin, approver, left)
 
   const client = new Client({ name: 'talk-to-claude-code', version: '1.0.0' })
@@ -657,13 +657,13 @@ export async function archiveThread(
     try {
       options.onRevokeError(error!)
     } catch {
-      // Reporting must never throw over the archive's own outcome.
+      // Reporting must never throw over the settle's own outcome.
     }
     return error
   }
 
   let detached = false
-  let result: ArchiveResult | undefined
+  let result: SettleResult | undefined
   try {
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
@@ -672,7 +672,7 @@ export async function archiveThread(
     )
     const read = await callT3(client, 't3_thread_read', { threadId, limit: 1 }, left())
     if (!read.thread || typeof read.thread !== 'object') {
-      throw new Error("T3 did not report the thread's state, so nothing was archived.")
+      throw new Error("T3 did not report the thread's state, so nothing was settled.")
     }
     const thread = read.thread as LiveThread
     const title = typeof thread.title === 'string' && thread.title ? thread.title : undefined
@@ -684,13 +684,13 @@ export async function archiveThread(
       result = { outcome: 'busy', title, status: thread.status }
     } else {
       const startedAt = Date.now()
-      const archiving = callT3(client, 't3_thread_organize', { threadId, action: 'archive' }, DETACHED_LIMIT_MS)
+      const settling = callT3(client, 't3_thread_organize', { threadId, action: 'archive' }, DETACHED_LIMIT_MS)
       let timer: NodeJS.Timeout | undefined
       const late = new Promise<'late'>(resolve => (timer = setTimeout(() => resolve('late'), left())))
-      const first = await Promise.race([archiving.then(() => 'done' as const), late]).finally(() => clearTimeout(timer))
+      const first = await Promise.race([settling.then(() => 'done' as const), late]).finally(() => clearTimeout(timer))
       if (first === 'late') {
         detached = true
-        void archiving
+        void settling
           .then(
             () => ({ ok: true, stdout: '', ms: Date.now() - startedAt }) as LateOutcome,
             (err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), ms: Date.now() - startedAt }) as LateOutcome,
@@ -705,7 +705,7 @@ export async function archiveThread(
           })
         result = { outcome: 'pending', title }
       } else {
-        result = { outcome: 'archived', title }
+        result = { outcome: 'settled', title }
       }
     }
   } finally {
