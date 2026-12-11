@@ -32,6 +32,7 @@ import {
   type LateOutcome,
 } from './t3.js'
 import { listFiles, readFile, ROOT_LABEL, searchFiles } from './files.js'
+import { deleteFile, TRACKING_LABEL, writeFile } from './tracking.js'
 import { randomBytes } from 'node:crypto'
 
 /** Shared across every MCP session this process serves. */
@@ -719,6 +720,9 @@ export function createServer(): McpServer {
         'call only asks, and you call again with its code once they say yes.\n\n' +
         `Project files: read_file, list_files and search_files read text files under the files root (${ROOT_LABEL}) ` +
         'and nothing else on this machine. Paths are relative to that root. They never change anything.\n\n' +
+        `Tracking folder: write_file and delete_file write, append to and delete text files in the tracking folder (${TRACKING_LABEL}) ` +
+        'and nowhere else. Paths are relative to that folder. Nothing outside it can be changed, nothing is ' +
+        'written or deleted through a link, and folders are never deleted.\n\n' +
         ROUTING_RULE +
         RELAY_DISCIPLINE,
     },
@@ -1225,6 +1229,7 @@ export function createServer(): McpServer {
 
   registerT3Tools(server)
   registerFileTools(server)
+  registerTrackingTools(server)
 
   return server
 }
@@ -1729,5 +1734,61 @@ function registerFileTools(server: McpServer): void {
       annotations: READ_ONLY,
     },
     async args => loggedCall('search_files', { ...args, pattern: brief(args.pattern) }, () => searchFiles(args)),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Tracking folder writes, locked to the tracking folder (see tracking.ts).
+
+function assertTrackingWritable(): void {
+  if (isReadOnly()) {
+    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). Nothing can be written or deleted.')
+  }
+}
+
+function registerTrackingTools(server: McpServer): void {
+  const where = `the tracking folder (${TRACKING_LABEL})`
+  server.registerTool(
+    'write_file',
+    {
+      title: 'Write a tracking file',
+      description:
+        `Create, overwrite or append to one text file in ${where}; nothing outside it can be written. Missing ` +
+        'subfolders inside it are created. Never writes through a symlink or junction. At most 1 MB per call; an ' +
+        'append may not make the file larger than 10 MB. Text only.',
+      inputSchema: {
+        path: z.string().min(1).describe(`The file, relative to ${where} or absolute in it.`),
+        content: z.string().describe('The text to write.'),
+        mode: z
+          .enum(['overwrite', 'append', 'create_only'])
+          .optional()
+          .describe('overwrite (default) replaces the file whole; append adds to its end; create_only only creates a new file and leaves an existing one as it is.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ path, content, mode }) =>
+      loggedCall('write_file', { path, mode: mode ?? 'overwrite', bytes: Buffer.byteLength(content) }, async () => {
+        assertTrackingWritable()
+        return writeFile({ path, content, mode })
+      }),
+  )
+
+  server.registerTool(
+    'delete_file',
+    {
+      title: 'Delete a tracking file',
+      description:
+        `Delete one file in ${where}; nothing outside it can be deleted. Never deletes a folder, the tracking ` +
+        'folder itself, or anything through a symlink or junction.',
+      inputSchema: {
+        path: z.string().min(1).describe(`The file, relative to ${where} or absolute in it.`),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ path }) =>
+      loggedCall('delete_file', { path }, async () => {
+        assertTrackingWritable()
+        return deleteFile({ path })
+      }),
   )
 }
