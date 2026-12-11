@@ -13,6 +13,7 @@
 //   - the tools are marked read-only and still work in read-only mode.
 //
 //   npm run build && node scripts/check-files.mjs
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -38,6 +39,8 @@ put(path.join(root, 'node_modules', 'm', 'index.js'), 'needle in modules\n')
 put(path.join(root, 'bin.dat'), Buffer.concat([Buffer.from('needle'), Buffer.from([0, 1, 2]), Buffer.from('needle\n')]))
 put(path.join(root, 'big.txt'), Array.from({ length: 6000 }, (_, i) => `row ${i + 1} ${'x'.repeat(60)}`).join('\n') + '\n')
 put(path.join(root, 'hits.txt'), Array.from({ length: 250 }, (_, i) => `hit ${i + 1}`).join('\n') + '\n')
+put(path.join(root, 'oneline.txt'), 'y'.repeat(300 * 1024) + 'farneedle')
+put(path.join(root, 'redos', 'r.txt'), 'a'.repeat(40) + 'b\n')
 for (let i = 0; i < 520; i++) put(path.join(root, 'many', `f${String(i).padStart(3, '0')}.txt`), 'x\n')
 
 // A junction needs no admin rights on Windows (a plain directory symlink elsewhere).
@@ -142,9 +145,22 @@ try {
 
   // A nonexistent path is a plain error; one outside the root is refused as outside, not as missing.
   const missing = await call('read_file', { path: 'nope.txt' })
-  check(missing.isError && /no file or folder/i.test(missing.text) && !leaks(missing.text), 'a missing file is a plain error', missing.text)
+  check(missing.isError && /not a file or folder under the files root/i.test(missing.text) && !leaks(missing.text), 'a missing file is a plain error', missing.text)
   const missingOut = await call('read_file', { path: '../outside/missing.txt' })
-  check(missingOut.isError && /outside the files root/.test(missingOut.text) && !/no file or folder/i.test(missingOut.text), 'a missing file outside is refused as outside', missingOut.text)
+  check(missingOut.isError && /outside the files root/.test(missingOut.text) && !/not a file or folder/i.test(missingOut.text), 'a missing file outside is refused as outside', missingOut.text)
+
+  // A link inside the root cannot tell what exists outside: an existing and a
+  // missing target behind the junction give the same answer.
+  for (const tool of ['read_file', 'list_files', 'search_files']) {
+    const args = p => (tool === 'search_files' ? { pattern: 'x', path: p } : { path: p })
+    const there = await call(tool, args('jx/secret.txt'))
+    const gone = await call(tool, args('jx/missing.txt'))
+    check(
+      there.isError && gone.isError && there.text.replace('jx/secret.txt', '#') === gone.text.replace('jx/missing.txt', '#'),
+      `${tool} answers the same for an existing and a missing path behind a link`,
+      `${there.text} | ${gone.text}`,
+    )
+  }
 
   // A walk from the root never follows a link, so the junction's content never shows.
   const walk = await call('list_files', { recursive: true, include_ignored: true })
@@ -211,6 +227,25 @@ try {
   const globbed = await call('search_files', { pattern: 'needle', glob: '*.js', include_ignored: true })
   check(/node_modules\/m\/index\.js:1:/.test(globbed.text) && !/x\.ts/.test(globbed.text), 'a glob limits which files are searched', globbed.text)
 
+  // A pattern that backtracks without end is stopped, and other tools answer meanwhile.
+  const slowStart = Date.now()
+  const slow = call('search_files', { pattern: '(a+)+$', path: 'redos' })
+  const readStart = Date.now()
+  const quick = await call('read_file', { path: 'a.txt', limit: 1 })
+  const readMs = Date.now() - readStart
+  check(!quick.isError && readMs < 2000, 'read_file answers while a slow search runs', `${readMs}ms`)
+  const slowResult = await slow
+  const slowMs = Date.now() - slowStart
+  check(slowResult.isError && /too long/.test(slowResult.text) && slowMs < 15000, 'a runaway pattern is stopped at the limit', `${slowMs}ms: ${slowResult.text}`)
+
+  // A match past column 10,000 is still found.
+  const farLine = await call('search_files', { pattern: 'farneedle', path: 'oneline.txt' })
+  check(!farLine.isError && /^oneline\.txt:1:/m.test(farLine.text), 'a match past column 10,000 is found', farLine.text.slice(0, 200))
+
+  // A file with no line break in its first 256 KB says so, not that it is empty.
+  const oneLine = await call('read_file', { path: 'oneline.txt' })
+  check(!/is empty/.test(oneLine.text) && /no line break/.test(oneLine.text), 'a long single line is not called empty', oneLine.text)
+
   // Read-only mode does not touch the file tools: they never write.
   process.env.CLAUDE_REMOTE_MCP_READONLY = '1'
   const ro = await call('read_file', { path: 'a.txt', limit: 1 })
@@ -221,6 +256,27 @@ try {
   const log = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
   const logged = new Set(log.map(e => e.tool))
   check(['read_file', 'read_file.result', 'read_file.error', 'list_files.result', 'search_files.result', 'search_files.error'].every(t => logged.has(t)), 'calls, results and errors are logged', [...logged].join(', '))
+  // When the configured root is itself a junction, an absolute path under its
+  // configured name still reads, and the link target stays the only root.
+  const rootLink = path.join(base, 'root-link')
+  symlinkSync(root, rootLink, 'junction')
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `const f = await import(${JSON.stringify(new URL('../dist/files.js', import.meta.url).href)});
+       const a = await f.readFile({ path: process.argv[1], limit: 1 });
+       let out = 'no';
+       try { await f.readFile({ path: process.argv[2] }) } catch (e) { out = e.message }
+       console.log(JSON.stringify({ a: a.text, out }))`,
+      path.join(rootLink, 'a.txt'),
+      path.join(outside, 'secret.txt'),
+    ],
+    { env: { ...process.env, TTCC_FILES_ROOT: rootLink }, encoding: 'utf8' },
+  )
+  const viaLink = child.status === 0 ? JSON.parse(child.stdout.trim().split('\n').pop()) : { a: child.stderr, out: '' }
+  check(/line 1/.test(viaLink.a) && /outside the files root/.test(viaLink.out), 'a root that is a junction reads absolute paths under its name', JSON.stringify(viaLink))
 } finally {
   await client.close()
   rmSync(base, { recursive: true, force: true })

@@ -1,5 +1,7 @@
 import { open, opendir, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads'
 
 /**
  * Read-only access to project files, locked to one folder: the files root.
@@ -9,7 +11,9 @@ import path from 'node:path'
  * The guard follows symlinks and junctions with the native realpath and then
  * checks where they really land, so a link inside the root that points
  * outside is refused. A walk never follows a link at all. Nothing here
- * writes, deletes or runs anything.
+ * writes, deletes or runs anything. A search runs in a worker thread that is
+ * stopped at a hard limit, so a pattern that backtracks without end cannot
+ * hold the server's event loop.
  *
  *   TTCC_FILES_ROOT   the files root (default C:\git)
  */
@@ -25,8 +29,8 @@ const FILE_CAP = 5_000
 const SCAN_BYTES_CAP = 32 * 1024 * 1024
 const PER_FILE_CAP = 1024 * 1024
 const LINE_TEXT_CAP = 300
-const REGEX_LINE_CAP = 10_000
 const WALK_BUDGET_MS = 10_000
+const SEARCH_KILL_MS = WALK_BUDGET_MS + 2_000
 const IGNORED = new Set(['.git', 'node_modules'])
 
 // Resolved once, at startup. A missing root makes the tools fail plainly; the
@@ -69,6 +73,9 @@ export async function resolveInside(input: string | undefined): Promise<Inside> 
   const root = await filesRoot()
   const raw = input || '.'
   const outside = () => new Error(`"${raw}" is outside the files root (${root}). Only files under it can be read.`)
+  // One answer whether the path is missing, unreadable or a link leading out,
+  // so a link inside the root cannot be used to probe what exists outside it.
+  const unavailable = () => new Error(`"${raw}" is not a file or folder under the files root.`)
 
   if (raw.includes('\0')) throw new Error('That path is not valid.')
   // UNC shares, \\?\ and \\.\ device paths, //server: refused before the disk is touched.
@@ -76,18 +83,21 @@ export async function resolveInside(input: string | undefined): Promise<Inside> 
   // A colon anywhere but a drive letter is a drive-relative path or an alternate data stream.
   if (IS_WIN && raw.indexOf(':', /^[a-zA-Z]:/.test(raw) ? 2 : 0) !== -1) throw outside()
 
-  const candidate = path.resolve(root, raw)
+  let candidate = path.resolve(root, raw)
+  // When the configured root is itself a link, an absolute path under its
+  // configured name means the same place under the real root.
+  if (!isInside(candidate, root, true) && isInside(candidate, ROOT_LABEL, true)) {
+    candidate = path.join(root, path.relative(ROOT_LABEL, candidate))
+  }
   if (!isInside(candidate, root, true)) throw outside()
 
   let real: string
   try {
     real = await realpath(candidate)
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code
-    if (code === 'ENOENT' || code === 'ENOTDIR') throw new Error(`No file or folder "${raw}" under the files root.`)
-    throw new Error(`"${raw}" cannot be opened.`)
+  } catch {
+    throw unavailable()
   }
-  if (!isInside(real, root, false)) throw new Error(`"${raw}" points outside the files root, so it cannot be read.`)
+  if (!isInside(real, root, false)) throw unavailable()
   return { real, rel: toRel(root, real) }
 }
 
@@ -136,7 +146,10 @@ export async function readFile(args: { path: string; offset?: number; limit?: nu
   if (truncated) text = text.slice(0, text.lastIndexOf('\n') + 1)
   const lines = splitLines(text)
   const known = truncated ? `in its first ${kb(READ_CAP)}` : 'in all'
-  if (lines.length === 0) return { text: `${target.rel} is empty.`, state: 'read', extra: { lines: 0 } }
+  if (lines.length === 0) {
+    const what = truncated ? `has no line break in its first ${kb(READ_CAP)}, so no whole line can be shown` : 'is empty'
+    return { text: `${target.rel} ${what}.`, state: 'read', extra: { lines: 0, truncated } }
+  }
 
   const first = args.offset ?? 1
   if (first > lines.length) {
@@ -310,14 +323,63 @@ export async function listFiles(args: {
   }
 }
 
-export async function searchFiles(args: {
+export interface SearchArgs {
   pattern: string
   literal?: boolean
   path?: string
   glob?: string
   ignore_case?: boolean
   include_ignored?: boolean
-}): Promise<ToolOutput> {
+}
+
+/**
+ * Search in a worker thread. The pattern comes from the client, and a
+ * regular expression that backtracks without end would otherwise hold the
+ * event loop every other tool shares; the worker is stopped at a hard limit.
+ */
+export function searchFiles(args: SearchArgs): Promise<ToolOutput> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { search: args } })
+    const done = () => {
+      clearTimeout(timer)
+      void worker.terminate()
+    }
+    const timer = setTimeout(() => {
+      done()
+      reject(
+        new Error(
+          `The search was stopped after ${SEARCH_KILL_MS / 1000} s because the pattern takes too long to run. ` +
+            'Try a simpler pattern, literal, or a narrower path.',
+        ),
+      )
+    }, SEARCH_KILL_MS)
+    worker.once('message', (reply: { ok: ToolOutput } | { error: string }) => {
+      done()
+      if ('ok' in reply) resolve(reply.ok)
+      else reject(new Error(reply.error))
+    })
+    worker.once('error', err => {
+      done()
+      reject(err)
+    })
+    worker.once('exit', () => {
+      // After a message or the limit this settles nothing; otherwise the worker died.
+      clearTimeout(timer)
+      reject(new Error('The search stopped before it finished.'))
+    })
+  })
+}
+
+const job = isMainThread ? undefined : (workerData as { search?: SearchArgs } | null)?.search
+if (job && parentPort) {
+  const port = parentPort
+  searchInWorker(job).then(
+    ok => port.postMessage({ ok }),
+    err => port.postMessage({ error: err instanceof Error ? err.message : String(err) }),
+  )
+}
+
+async function searchInWorker(args: SearchArgs): Promise<ToolOutput> {
   let re: RegExp
   try {
     re = new RegExp(args.literal ? escapeRegExp(args.pattern) : args.pattern, args.ignore_case ? 'i' : '')
@@ -396,7 +458,7 @@ export async function searchFiles(args: {
     const lines = splitLines(read.bytes.toString('utf8'))
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!
-      if (!re.test(line.length > REGEX_LINE_CAP ? line.slice(0, REGEX_LINE_CAP) : line)) continue
+      if (!re.test(line)) continue
       if (found.length === MATCH_CAP) {
         stats.stopped = `stopped at ${MATCH_CAP} matches`
         break search

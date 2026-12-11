@@ -466,16 +466,23 @@ including every folder and file met during a recursive list or search:
   paths and alternate data streams.
 - The path is resolved with the native realpath, which follows symlinks and junctions, and must
   then be the root or under it. A sibling such as `C:\git-other` does not count as under `C:\git`.
-  A link inside the root that points outside is refused.
+  A link inside the root that points outside is refused. If the root itself is a link, absolute
+  paths under its configured name are read from the real folder it points to.
 - A recursive list or search never follows a link: links are listed with a trailing `@` and
   skipped.
-- A missing path is a plain error that says nothing about anything outside the root.
+- A missing path, and a path behind a link that leads outside, get the same plain error, so it
+  says nothing about what exists outside the root.
 
-Limits: `read_file` reads at most the first 256 KB of a file (and says so) and refuses binary files;
+Limits: `read_file` reads at most the first 256 KB of a file (and says so) and does not show binary files;
 `offset` and `limit` pick lines. `list_files` returns at most 500 entries. `search_files` returns at
 most 200 matches and stops after 5,000 files, 32 MB or 10 seconds; it skips binary files and files
-over 1 MB. Both skip `.git` and `node_modules` unless `include_ignored` is set, and both say when
-they were cut short.
+over 1 MB. It runs in a worker thread that is stopped after 12 seconds, so a regular expression
+that backtracks without end cannot stall the server. Both skip `.git` and `node_modules` unless
+`include_ignored` is set, and both say when they were cut short.
+
+Everything under the root is readable by direct path, including `.env` files and `.git/config`:
+the `.git` and `node_modules` skip only applies to walks. Keep secrets out of the files root, or
+point `TTCC_FILES_ROOT` at a narrower folder.
 
 | Variable | Default |
 |---|---|
