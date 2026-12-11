@@ -213,6 +213,9 @@ HTTP mode binds `127.0.0.1:8787/mcp` by default and refuses to start without
 | `t3_thread_send` | Sends a message to a T3 Code thread, named by its title |
 | `t3_thread_show` | A T3 Code thread's status and latest reply |
 | `t3_thread_settle` | Settles a T3 Code thread once its job is done, so it leaves the list (refuses a busy one) |
+| `read_file` | Reads one text file under the files root (`C:\git` by default), with line numbers |
+| `list_files` | Lists a folder under the files root, optionally recursive and filtered by a glob |
+| `search_files` | Searches text files under the files root for a regex or plain text, as `path:line:text` |
 
 Sessions are addressed by the name you gave them, the registry name, the session id (or a unique
 prefix), or the pid. Results use the name you gave: the registry only carries one derived from the
@@ -447,9 +450,41 @@ pending or the call failed with an error. A settle still running at the ceiling 
 | `T3_ORIGIN` | `origin` in `<T3CODE_HOME>/userdata/server-runtime.json`: the running T3 server |
 | `T3_CLI_TIMEOUT_MS` | none: a lower cap on how long a call waits for the CLI, for tests |
 
+### Project files
+
+`read_file`, `list_files` and `search_files` let the client read project files directly, without
+spending a session's turn on it. They are locked to one folder, the **files root**: `C:\git` by
+default, or the folder named by `TTCC_FILES_ROOT`. Nothing else on the machine can be read, listed
+or searched, and nothing is ever written, deleted or run. The tools are marked read-only
+(`readOnlyHint`) and work in `CLAUDE_REMOTE_MCP_READONLY=1` mode too.
+
+Paths are relative to the root, or absolute under it. One guard checks every path a tool opens,
+including every folder and file met during a recursive list or search:
+
+- UNC and device paths (`\\server\share`, `//server`, `\\?\`, `\\.\`) are refused before the
+  disk is touched, as are other drives, absolute paths elsewhere, `../` escapes, drive-relative
+  paths and alternate data streams.
+- The path is resolved with the native realpath, which follows symlinks and junctions, and must
+  then be the root or under it. A sibling such as `C:\git-other` does not count as under `C:\git`.
+  A link inside the root that points outside is refused.
+- A recursive list or search never follows a link: links are listed with a trailing `@` and
+  skipped.
+- A missing path is a plain error that says nothing about anything outside the root.
+
+Limits: `read_file` reads at most the first 256 KB of a file (and says so) and refuses binary files;
+`offset` and `limit` pick lines. `list_files` returns at most 500 entries. `search_files` returns at
+most 200 matches and stops after 5,000 files, 32 MB or 10 seconds; it skips binary files and files
+over 1 MB. Both skip `.git` and `node_modules` unless `include_ignored` is set, and both say when
+they were cut short.
+
+| Variable | Default |
+|---|---|
+| `TTCC_FILES_ROOT` | `C:\git`: the only folder the file tools can read |
+
 ## Permissions
 
-Reads are always allowed. Writes are conservative by default and configurable by environment:
+Reads are always allowed, including the file tools, which only ever read under the files root
+(see [Project files](#project-files)). Writes are conservative by default and configurable by environment:
 
 | Variable | Effect |
 |---|---|

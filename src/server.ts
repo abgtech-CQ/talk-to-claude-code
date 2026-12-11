@@ -31,6 +31,7 @@ import {
   readMessages,
   type LateOutcome,
 } from './t3.js'
+import { listFiles, readFile, ROOT_LABEL, searchFiles } from './files.js'
 import { randomBytes } from 'node:crypto'
 
 /** Shared across every MCP session this process serves. */
@@ -716,6 +717,8 @@ export function createServer(): McpServer {
         't3_thread_show shows the thread is done and its job is really complete; it leaves a thread that ' +
         'is working or waiting on an answer as it is. Refer to projects and threads by name. A start in a new worktree needs the user\'s spoken yes: the first ' +
         'call only asks, and you call again with its code once they say yes.\n\n' +
+        `Project files: read_file, list_files and search_files read text files under the files root (${ROOT_LABEL}) ` +
+        'and nothing else on this machine. Paths are relative to that root. They never change anything.\n\n' +
         ROUTING_RULE +
         RELAY_DISCIPLINE,
     },
@@ -1221,6 +1224,7 @@ export function createServer(): McpServer {
   )
 
   registerT3Tools(server)
+  registerFileTools(server)
 
   return server
 }
@@ -1256,8 +1260,8 @@ function assertT3Writable(): void {
 const worktreeConfirms = new Map<string, { args: string; expires: number }>()
 const CONFIRM_TTL_MS = 5 * 60_000
 
-/** Run a T3 tool body with entry, result and error logging. */
-async function t3Call(
+/** Run a tool body (T3 or files) with entry, result and error logging. */
+async function loggedCall(
   tool: string,
   detail: Record<string, unknown>,
   body: (startedAt: number) => Promise<{ text: string; state: string; extra?: Record<string, unknown> }>,
@@ -1291,7 +1295,7 @@ function registerT3Tools(server: McpServer): void {
     },
     async ({ project, detailed }) => {
       describeClientOnce(server)
-      return t3Call('t3_thread_list', { project, detailed }, async () => {
+      return loggedCall('t3_thread_list', { project, detailed }, async () => {
         // From the database, not the CLI: the CLI takes 2-30 s depending on
         // load, which a voice call cannot afford for a read.
         const target = project ? await resolveProject(project) : undefined
@@ -1356,7 +1360,7 @@ function registerT3Tools(server: McpServer): void {
     },
     async ({ project, message, title, worktree, branch, provider, model, confirm }) => {
       describeClientOnce(server)
-      return t3Call(
+      return loggedCall(
         't3_thread_start',
         { project, message: brief(message), title, worktree, branch, provider, model, confirm: confirm !== undefined },
         async startedAt => {
@@ -1463,7 +1467,7 @@ function registerT3Tools(server: McpServer): void {
     },
     async ({ thread, message, project }) => {
       describeClientOnce(server)
-      return t3Call('t3_thread_send', { thread, project, message: brief(message) }, async startedAt => {
+      return loggedCall('t3_thread_send', { thread, project, message: brief(message) }, async startedAt => {
         assertT3Writable()
         const projectId = project ? (await resolveProject(project)).id : undefined
         const target = await resolveThread(thread, projectId)
@@ -1511,7 +1515,7 @@ function registerT3Tools(server: McpServer): void {
     },
     async ({ thread, project, messages }) => {
       describeClientOnce(server)
-      return t3Call('t3_thread_show', { thread, project, messages }, async startedAt => {
+      return loggedCall('t3_thread_show', { thread, project, messages }, async startedAt => {
         const projectId = project ? (await resolveProject(project)).id : undefined
         const target = await resolveThread(thread, projectId)
         // The database answers in milliseconds; the CLI in 2-30 s. The CLI
@@ -1581,7 +1585,7 @@ function registerT3Tools(server: McpServer): void {
     },
     async ({ thread, project }) => {
       describeClientOnce(server)
-      return t3Call('t3_thread_settle', { thread, project }, async startedAt => {
+      return loggedCall('t3_thread_settle', { thread, project }, async startedAt => {
         assertT3Writable()
         const projectId = project ? (await resolveProject(project)).id : undefined
         const target = await resolveThread(thread, projectId)
@@ -1652,5 +1656,78 @@ function registerT3Tools(server: McpServer): void {
         }
       })
     },
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Project files, read-only, locked to the files root (see files.ts).
+
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const
+
+function registerFileTools(server: McpServer): void {
+  const pathArg = z
+    .string()
+    .optional()
+    .describe(`A path under the files root (${ROOT_LABEL}), relative to it or absolute. Omit for the root itself.`)
+  const includeIgnored = z.boolean().optional().describe('Also look inside .git and node_modules folders (skipped by default).')
+
+  server.registerTool(
+    'read_file',
+    {
+      title: 'Read a project file',
+      description:
+        `Read one text file under the files root (${ROOT_LABEL}); nothing outside it can be read. Returns numbered ` +
+        'lines. At most the first 256 KB of a file is read, and binary files are not shown. Use offset and limit for a ' +
+        'part of a long file.',
+      inputSchema: {
+        path: z.string().min(1).describe(`The file, relative to the files root (${ROOT_LABEL}) or absolute under it.`),
+        offset: z.number().int().min(1).optional().describe('First line to show, counted from 1 (default 1).'),
+        limit: z.number().int().min(1).max(5000).optional().describe('How many lines to show (default: all that fit).'),
+      },
+      annotations: READ_ONLY,
+    },
+    async ({ path, offset, limit }) => loggedCall('read_file', { path, offset, limit }, () => readFile({ path, offset, limit })),
+  )
+
+  server.registerTool(
+    'list_files',
+    {
+      title: 'List project files',
+      description:
+        `List a folder under the files root (${ROOT_LABEL}); nothing outside it can be listed. Folders end in /, ` +
+        'links end in @ and are never followed. At most 500 entries; .git and node_modules are skipped unless asked.',
+      inputSchema: {
+        path: pathArg,
+        recursive: z.boolean().optional().describe('Include everything below the folder, not just what is directly in it.'),
+        glob: z
+          .string()
+          .optional()
+          .describe('Only entries matching this pattern, e.g. *.ts or src/**/*.md. A pattern without / matches the name.'),
+        include_ignored: includeIgnored,
+      },
+      annotations: READ_ONLY,
+    },
+    async args => loggedCall('list_files', { ...args }, () => listFiles(args)),
+  )
+
+  server.registerTool(
+    'search_files',
+    {
+      title: 'Search project files',
+      description:
+        `Search text files under the files root (${ROOT_LABEL}) for a regular expression; nothing outside it is ` +
+        'searched. Returns path:line:text, at most 200 matches. Skips binary files, files over 1 MB, links, and ' +
+        '.git and node_modules unless asked.',
+      inputSchema: {
+        pattern: z.string().min(1).describe('A JavaScript regular expression, or plain text with literal set.'),
+        literal: z.boolean().optional().describe('Search for the pattern as plain text, not as a regular expression.'),
+        path: pathArg.describe(`A file or folder under the files root (${ROOT_LABEL}) to search. Omit for the whole root.`),
+        glob: z.string().optional().describe('Only search files matching this pattern, e.g. *.ts. A pattern without / matches the name.'),
+        ignore_case: z.boolean().optional().describe('Match regardless of upper and lower case.'),
+        include_ignored: includeIgnored,
+      },
+      annotations: READ_ONLY,
+    },
+    async args => loggedCall('search_files', { ...args, pattern: brief(args.pattern) }, () => searchFiles(args)),
   )
 }
