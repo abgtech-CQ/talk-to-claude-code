@@ -718,6 +718,11 @@ export function createServer(): McpServer {
         't3_thread_show shows the thread is done and its job is really complete; it leaves a thread that ' +
         'is working or waiting on an answer as it is. Refer to projects and threads by name. A start in a new worktree needs the user\'s spoken yes: the first ' +
         'call only asks, and you call again with its code once they say yes.\n\n' +
+        'What a thread is doing, and whether it is waiting, always comes from t3_thread_list and t3_thread_show, ' +
+        'never from files. The tracking/status folder holds only briefs for threads waiting on Clinton: list it ' +
+        'to find them, read one for the question, options and recommendation, and confirm with t3_thread_show ' +
+        'that the thread really is waiting. A brief for a thread that is not waiting is stale: ignore it and ' +
+        "tell that thread's manager to delete it.\n\n" +
         `Project files: read_file, list_files and search_files read text files under the files root (${ROOT_LABEL}) ` +
         'and nothing else on this machine. Paths are relative to that root. They never change anything.\n\n' +
         `Tracking folder: write_file and delete_file write, append to and delete text files in the tracking folder (${TRACKING_LABEL}) ` +
