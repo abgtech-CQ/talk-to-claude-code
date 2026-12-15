@@ -237,6 +237,19 @@ const lastCli = () => cliCalls().at(-1)
 const speakOf = text => /^SPEAK: (.*)$/m.exec(text)?.[1] ?? ''
 
 try {
+  // Thread state comes from T3, never from tracking files.
+  const instructions = client.getInstructions() ?? ''
+  const stateRule =
+    'What a thread is doing, and whether it is waiting, always comes from t3_thread_list and t3_thread_show, never from files. ' +
+    'The tracking/status folder holds only briefs for threads waiting on Clinton: list it to find them, read one for the ' +
+    'question, options and recommendation, and confirm with t3_thread_show that the thread really is waiting. A brief for a ' +
+    "thread that is not waiting is stale: ignore it and tell that thread's manager to delete it."
+  const at = instructions.indexOf(stateRule)
+  check(
+    at > instructions.indexOf('T3 Code threads:') && instructions.indexOf('T3 Code threads:') >= 0 && at < instructions.indexOf('Project files:'),
+    'the instructions say thread state comes from the T3 tools, right after the T3 paragraph',
+  )
+
   // List across every project: from the database, no CLI call.
   const all = await call('t3_thread_list', {})
   const allSpeak = speakOf(all.text)
