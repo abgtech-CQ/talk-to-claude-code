@@ -474,6 +474,8 @@ including every folder and file met during a recursive list or search:
   skipped.
 - A missing path, and a path behind a link that leads outside, get the same plain error, so it
   says nothing about what exists outside the root.
+- The retired tracking files are refused, hidden from lists and skipped by searches (see
+  [Retired tracking files](#retired-tracking-files)).
 
 Limits: `read_file` reads at most the first 256 KB of a file (and says so) and does not show binary files;
 `offset` and `limit` pick lines. `list_files` returns at most 500 entries. `search_files` returns at
@@ -518,6 +520,8 @@ One guard checks every path both tools touch:
 - Missing folders are created one at a time and checked again after each; the folder is checked
   again right before the rename or delete.
 - Refusals name only what was asked for and the tracking folder, never anything outside it.
+- The retired tracking files cannot be written or deleted (see
+  [Retired tracking files](#retired-tracking-files)).
 
 Because the tracking folder is under the files root by default, `read_file`, `list_files` and
 `search_files` can read what these tools write.
@@ -525,6 +529,25 @@ Because the tracking folder is under the files root by default, `read_file`, `li
 | Variable | Default |
 |---|---|
 | `TTCC_TRACKING_ROOT` | `C:\git\AgenticBizGenerator\tracking`: the only folder `write_file` and `delete_file` can change |
+
+### Retired tracking files
+
+AgenticBizGenerator moved thread state to T3, so these files in the tracking folder are retired:
+`open-items.md`, `done.md`, `usage-log.md` and `t3-state.json` at its top, and the `briefs` folder
+with everything under it. `tracking/status/` and every other file are not affected.
+
+- `read_file`, `write_file` and `delete_file` refuse them, whether or not they exist, with a message
+  that says to get thread state live with `t3_thread_list` and `t3_thread_show`, and that the
+  waiting-on-Clinton items are the files in `tracking/status`.
+- `list_files` hides them and says how many it hid; `search_files` skips them and says how many it
+  skipped, so their contents are never returned. Both refuse a `path` that names one.
+- The match is on the resolved path, the same one the guards use, so every spelling is caught:
+  relative to the tracking folder or to the files root, absolute, either slash, any case,
+  `..` detours, trailing dots and spaces, and 8.3 short names on Windows.
+- A refused call is still logged in `calls.log`: the call line, then a `.error` line with
+  `"retired": true`.
+
+The list is fixed in `src/retired.ts`.
 
 ## Permissions
 

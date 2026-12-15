@@ -2,6 +2,7 @@ import { open, opendir, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads'
+import { isRetired, refuseRetired, RETIRED_MESSAGE, RetiredError } from './retired.js'
 
 /**
  * Read-only access to project files, locked to one folder: the files root.
@@ -13,7 +14,8 @@ import { isMainThread, parentPort, Worker, workerData } from 'node:worker_thread
  * outside is refused. A walk never follows a link at all. Nothing here
  * writes, deletes or runs anything. A search runs in a worker thread that is
  * stopped at a hard limit, so a pattern that backtracks without end cannot
- * hold the server's event loop.
+ * hold the server's event loop. The retired tracking files (see retired.ts)
+ * are refused by the guard and skipped by every walk.
  *
  *   TTCC_FILES_ROOT   the files root (default C:\git)
  */
@@ -100,6 +102,8 @@ export async function resolveInside(input: string | undefined): Promise<Inside> 
   const unavailable = () => new Error(`"${raw}" is not a file or folder under the files root.`)
 
   const candidate = lexicalCandidate(raw, root, ROOT_LABEL, outside)
+  // Before the disk is touched, so a retired name gets the same answer whether it exists or not.
+  await refuseRetired(candidate)
 
   let real: string
   try {
@@ -108,6 +112,8 @@ export async function resolveInside(input: string | undefined): Promise<Inside> 
     throw unavailable()
   }
   if (!isInside(real, root, false)) throw unavailable()
+  // Again on the real path: an 8.3 short name or other alias is only known here.
+  await refuseRetired(real)
   return { real, rel: toRel(root, real) }
 }
 
@@ -190,6 +196,8 @@ interface WalkStats {
   visited: number
   links: number
   unreadable: number
+  /** Retired tracking entries skipped (see retired.ts). */
+  retired: number
   stopped?: string
 }
 
@@ -228,6 +236,10 @@ async function* walk(
       if (!opts.includeIgnored && IGNORED.has(dirent.name)) continue
       const rel = dir.rel === '.' ? dirent.name : `${dir.rel}/${dirent.name}`
       const real = path.join(dir.real, dirent.name)
+      if (await isRetired(real)) {
+        stats.retired++
+        continue
+      }
       if (dirent.isSymbolicLink()) {
         stats.links++
         yield { rel, name: dirent.name, real, kind: 'link' }
@@ -300,7 +312,7 @@ export async function listFiles(args: {
   if (!(await stat(start.real)).isDirectory()) throw new Error(`"${start.rel}" is not a folder. Use read_file to read it.`)
 
   const matches = globMatcher(args.glob)
-  const stats: WalkStats = { visited: 0, links: 0, unreadable: 0 }
+  const stats: WalkStats = { visited: 0, links: 0, unreadable: 0, retired: 0 }
   const rows: string[] = []
   const walker = walk(
     start,
@@ -324,6 +336,7 @@ export async function listFiles(args: {
       stats.stopped && `truncated: ${stats.stopped}`,
       stats.links > 0 && `${plural(stats.links, 'link')} marked @, not followed`,
       stats.unreadable > 0 && `${plural(stats.unreadable, 'folder')} could not be opened`,
+      stats.retired > 0 && `${plural(stats.retired, 'retired tracking entry', 'retired tracking entries')} hidden`,
       !args.include_ignored && '.git and node_modules skipped',
     ])
   return {
@@ -366,7 +379,8 @@ export function searchFiles(args: SearchArgs): Promise<ToolOutput> {
     worker.once('message', (reply: { ok: ToolOutput } | { error: string }) => {
       done()
       if ('ok' in reply) resolve(reply.ok)
-      else reject(new Error(reply.error))
+      // The class does not cross the thread; the message does.
+      else reject(reply.error === RETIRED_MESSAGE ? new RetiredError() : new Error(reply.error))
     })
     worker.once('error', err => {
       done()
@@ -402,7 +416,7 @@ async function searchInWorker(args: SearchArgs): Promise<ToolOutput> {
 
   const start = await resolveInside(args.path)
   const deadline = Date.now() + WALK_BUDGET_MS
-  const stats: WalkStats = { visited: 0, links: 0, unreadable: 0 }
+  const stats: WalkStats = { visited: 0, links: 0, unreadable: 0, retired: 0 }
   const matches = globMatcher(args.glob)
 
   async function* candidates(): AsyncGenerator<{ rel: string }> {
@@ -486,6 +500,7 @@ async function searchInWorker(args: SearchArgs): Promise<ToolOutput> {
     tooBig > 0 && `${tooBig} over ${kb(PER_FILE_CAP)} skipped`,
     stats.links > 0 && `${plural(stats.links, 'link')} not followed`,
     stats.unreadable > 0 && `${stats.unreadable} could not be opened`,
+    stats.retired > 0 && `${plural(stats.retired, 'retired tracking entry', 'retired tracking entries')} skipped`,
     !args.include_ignored && '.git and node_modules skipped',
   ])
   const header =

@@ -32,6 +32,7 @@ import {
   type LateOutcome,
 } from './t3.js'
 import { listFiles, readFile, ROOT_LABEL, searchFiles } from './files.js'
+import { RetiredError } from './retired.js'
 import { deleteFile, TRACKING_LABEL, writeFile } from './tracking.js'
 import { randomBytes } from 'node:crypto'
 
@@ -1283,7 +1284,11 @@ async function loggedCall(
     logCall(`${tool}.result`, { state: out.state, ms: Date.now() - startedAt, ...out.extra })
     return text(out.text)
   } catch (err) {
-    logCall(`${tool}.error`, { ms: Date.now() - startedAt, error: brief(err instanceof Error ? err.message : err, 300) })
+    logCall(`${tool}.error`, {
+      ms: Date.now() - startedAt,
+      ...(err instanceof RetiredError ? { retired: true } : {}),
+      error: brief(err instanceof Error ? err.message : err, 300),
+    })
     return failure(err)
   }
 }
@@ -1688,7 +1693,8 @@ function registerFileTools(server: McpServer): void {
       description:
         `Read one text file under the files root (${ROOT_LABEL}); nothing outside it can be read. Returns numbered ` +
         'lines. At most the first 256 KB of a file is read, and binary files are not shown. Use offset and limit for a ' +
-        'part of a long file.',
+        'part of a long file. The retired tracking files (open-items.md, done.md, usage-log.md, t3-state.json and ' +
+        'briefs/ in AgenticBizGenerator/tracking) are retired and cannot be read; get thread state with t3_thread_list and t3_thread_show.',
       inputSchema: {
         path: z.string().min(1).describe(`The file, relative to the files root (${ROOT_LABEL}) or absolute under it.`),
         offset: z.number().int().min(1).optional().describe('First line to show, counted from 1 (default 1).'),
@@ -1760,7 +1766,8 @@ function registerTrackingTools(server: McpServer): void {
       description:
         `Create, overwrite or append to one text file in ${where}; nothing outside it can be written. Missing ` +
         'subfolders inside it are created. Never writes through a symlink or junction. At most 1 MB per call; an ' +
-        'append may not make the file larger than 10 MB. Text only.',
+        'append may not make the file larger than 10 MB. Text only. The retired tracking files (open-items.md, ' +
+        'done.md, usage-log.md, t3-state.json and briefs/) are retired and cannot be changed.',
       inputSchema: {
         path: z.string().min(1).describe(`The file, relative to ${where} or absolute in it.`),
         content: z.string().describe('The text to write.'),
@@ -1784,7 +1791,8 @@ function registerTrackingTools(server: McpServer): void {
       title: 'Delete a tracking file',
       description:
         `Delete one file in ${where}; nothing outside it can be deleted. Never deletes a folder, the tracking ` +
-        'folder itself, or anything through a symlink or junction.',
+        'folder itself, or anything through a symlink or junction. The retired tracking files (open-items.md, ' +
+        'done.md, usage-log.md, t3-state.json and briefs/) are retired and cannot be changed.',
       inputSchema: {
         path: z.string().min(1).describe(`The file, relative to ${where} or absolute in it.`),
       },

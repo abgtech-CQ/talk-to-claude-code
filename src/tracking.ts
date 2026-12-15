@@ -3,6 +3,9 @@ import { constants, type Stats } from 'node:fs'
 import { lstat, mkdir, open, realpath, rename, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { isInside, lexicalCandidate, type ToolOutput } from './files.js'
+import { refuseRetired, TRACKING_LABEL } from './retired.js'
+
+export { TRACKING_LABEL }
 
 /**
  * Writes and deletes, locked to one folder: the tracking folder.
@@ -16,13 +19,12 @@ import { isInside, lexicalCandidate, type ToolOutput } from './files.js'
  * that same path, which also catches a reparse point Node does not flag as a
  * link. Missing folders are created one at a time and checked again; the
  * parent folder is checked again right before a rename or unlink. Calls run
- * one at a time, so two appends cannot both pass the size cap.
+ * one at a time, so two appends cannot both pass the size cap. The retired
+ * tracking files (see retired.ts) are refused before anything else.
  *
  *   TTCC_TRACKING_ROOT   the tracking folder (default C:\git\AgenticBizGenerator\tracking)
  */
 const IS_WIN = process.platform === 'win32'
-
-export const TRACKING_LABEL = path.resolve(process.env.TTCC_TRACKING_ROOT || 'C:\\git\\AgenticBizGenerator\\tracking')
 
 const WRITE_CAP = 1024 * 1024
 const APPEND_RESULT_CAP = 10 * 1024 * 1024
@@ -96,6 +98,7 @@ async function resolveTracking(input: string): Promise<Target> {
   const outside = () =>
     new Error(`"${raw}" is outside the tracking folder (${root}). Only files in it can be written or deleted.`)
   const candidate = lexicalCandidate(raw, root, TRACKING_LABEL, outside)
+  await refuseRetired(candidate)
 
   const segments = path.relative(root, candidate).split(path.sep).filter(Boolean)
   let existing = root
@@ -115,10 +118,19 @@ async function resolveTracking(input: string): Promise<Target> {
     existing = next
     info = st
   }
-  const existingReal = await confirmed(existing, root, r)
   const missing = segments.slice(depth)
+  let existingReal: string
+  try {
+    existingReal = await confirmed(existing, root, r)
+  } catch (err) {
+    // An alias such as an 8.3 short name fails the link check; a retired target still gets the retired answer.
+    const aliased = await realpath(existing).catch(() => undefined)
+    if (aliased) await refuseRetired(path.join(aliased, ...missing))
+    throw err
+  }
   const real = path.join(existingReal, ...missing)
   if (!isInside(real, root, false)) throw outside()
+  await refuseRetired(real)
   return {
     raw,
     root,
