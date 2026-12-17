@@ -10,7 +10,9 @@
 //   - a worktree start takes a second call with a one-time code;
 //   - settle goes through T3's MCP endpoint with a one-time full-access
 //     credential that is always revoked, and refuses a busy thread;
-//   - read-only mode refuses start, send and settle; every call is logged.
+//   - stop interrupts only a thread T3 shows running or waiting, through the
+//     same one-time credential, and says stopped only once T3 shows no run;
+//   - read-only mode refuses start, send, settle and stop; every call is logged.
 //
 //   npm run build && node scripts/check-t3.mjs
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
@@ -123,8 +125,8 @@ if (process.platform === 'win32') {
   db.close()
 }
 
-// A fake T3 server: the OAuth endpoints for MCP clients, and /mcp with the two
-// orchestrator tools settling uses, backed by `live`.
+// A fake T3 server: the OAuth endpoints for MCP clients, and /mcp with the
+// orchestrator tools settling and stopping use, backed by `live`.
 const live = new Map([
   ['thr-a2', { title: 'Write release notes', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
   ['thr-c1', { title: 'Review: PR 4', status: 'running', activeRunId: 'run-x', pendingRequestCount: 0, archived: false }],
@@ -133,7 +135,7 @@ const live = new Map([
   ['thr-d1', { title: 'Tidy docs', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
   ['mcp:old', { title: 'Old settled one', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: true }],
 ])
-const t3 = { issued: [], revoked: [], organize: [], challenges: new Map(), codes: new Map() }
+const t3 = { issued: [], revoked: [], organize: [], interrupt: [], challenges: new Map(), codes: new Map() }
 const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
 const { StreamableHTTPServerTransport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js')
 const { z } = await import('zod')
@@ -158,6 +160,13 @@ const fakeMcp = () => {
       db.close()
     }
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: { sequence: t3.organize.length } }
+  })
+  mcp.registerTool('t3_thread_interrupt', { inputSchema: { threadId: z.string(), reason: z.string().optional(), runId: z.string().optional(), stop: z.boolean().optional() } }, async args => {
+    t3.interrupt.push(args)
+    const thread = live.get(args.threadId)
+    if (!process.env.T3_FAKE_INTERRUPT_STUCK) Object.assign(thread, { status: 'interrupted', activeRunId: null, pendingRequestCount: 0 })
+    if (process.env.T3_FAKE_READ_FAIL_AFTER_INTERRUPT) process.env.T3_FAKE_NO_THREAD = '1'
+    return { content: [{ type: 'text', text: 'ok' }], structuredContent: { interrupted: true } }
   })
   return mcp
 }
@@ -409,6 +418,63 @@ ${JSON.stringify(lastCli())}`)
   }
   check(lastCli()?.stdin === 'slow one' && lateLog?.ok === true, 'the slow send was not cut off, and its outcome is logged late', JSON.stringify(lateLog))
 
+  // Stop: a finished thread is left alone from the database, with no CLI or T3 call.
+  check(/t3_thread_stop stops a thread's running turn: use it only when the user asks to stop a thread\./.test(instructions),
+    'the instructions name t3_thread_stop and when to use it')
+  {
+    const before = cliCalls().length
+    const idle = await call('t3_thread_stop', { thread: 'release notes' })
+    check(!idle.isError && /state=idle thread=thr-a2/.test(idle.text) && /SPEAK: Write release notes is not working right now, so there is nothing to stop\.$/m.test(idle.text) &&
+      cliCalls().length === before && t3.issued.length === 0 && t3.interrupt.length === 0,
+      'stop of a finished thread reports nothing to stop, with no CLI or T3 call', idle.text)
+  }
+  // Stop a running thread: interrupt once, confirmed from T3's state, credential revoked.
+  live.set('mcp:stop1', { title: 'Runaway task', status: 'running', activeRunId: 'run-s1', pendingRequestCount: 0, archived: false })
+  const stopRun = await call('t3_thread_stop', { thread: 'mcp:stop1' })
+  check(!stopRun.isError && /state=stopped thread=mcp:stop1/.test(stopRun.text) && /SPEAK: Stopped Runaway task\.$/m.test(stopRun.text),
+    'stop interrupts a running thread and confirms it stopped', stopRun.text)
+  check(t3.interrupt.length === 1 && t3.interrupt[0].threadId === 'mcp:stop1' && t3.interrupt[0].runId === undefined && t3.interrupt[0].stop === undefined,
+    'stop calls T3 interrupt once with the thread id only', JSON.stringify(t3.interrupt))
+  check(live.get('mcp:stop1').status === 'interrupted' && t3.issued.length > 0 && t3.issued.every(tok => t3.revoked.includes(tok)),
+    'the stopped thread is interrupted in T3 and the stop credential is revoked', JSON.stringify(t3))
+  check(!/mcp:|thr-/.test(speakOf(stopRun.text)), 'the stop SPEAK line carries no ids', stopRun.text)
+  // Waiting on an answer: stopped too, and the spoken line says it was waiting.
+  live.set('mcp:stop2', { title: 'Asking thread', status: 'running', activeRunId: 'run-s2', pendingRequestCount: 1, archived: false })
+  const stopWaiting = await call('t3_thread_stop', { thread: 'mcp:stop2' })
+  check(/state=stopped/.test(stopWaiting.text) && /SPEAK: Stopped Asking thread; it was waiting on an answer from you\.$/m.test(stopWaiting.text),
+    'stop of a thread waiting on an answer stops it and says so', stopWaiting.text)
+  // T3 says it is idle (or settled): nothing is interrupted.
+  t3.interrupt.length = 0
+  const stopLiveIdle = await call('t3_thread_stop', { thread: 'mcp:old' })
+  check(/state=idle/.test(stopLiveIdle.text) && /nothing to stop/.test(speakOf(stopLiveIdle.text)) && t3.interrupt.length === 0,
+    'stop of a thread T3 shows idle interrupts nothing', stopLiveIdle.text)
+  // An interrupt T3 accepts but the run has not ended inside the window: stopping.
+  live.set('mcp:stop3', { title: 'Slow stopper', status: 'running', activeRunId: 'run-s3', pendingRequestCount: 0, archived: false })
+  process.env.T3_FAKE_INTERRUPT_STUCK = '1'
+  const s0 = Date.now()
+  const stuck = await call('t3_thread_stop', { thread: 'mcp:stop3' })
+  delete process.env.T3_FAKE_INTERRUPT_STUCK
+  check(!stuck.isError && /state=stopping/.test(stuck.text) && /still winding down/.test(speakOf(stuck.text)) && Date.now() - s0 < 12_000,
+    'a run still going after the interrupt is reported as stopping, not stopped', stuck.text)
+  // The confirming read fails after the interrupt was sent: stopping, not an error.
+  live.set('mcp:stop4', { title: 'Lost read', status: 'running', activeRunId: 'run-s4', pendingRequestCount: 0, archived: false })
+  process.env.T3_FAKE_READ_FAIL_AFTER_INTERRUPT = '1'
+  const lost = await call('t3_thread_stop', { thread: 'mcp:stop4' })
+  delete process.env.T3_FAKE_READ_FAIL_AFTER_INTERRUPT
+  delete process.env.T3_FAKE_NO_THREAD
+  check(!lost.isError && /state=stopping/.test(lost.text), 'a failed confirming read after the interrupt reports stopping, not an error', lost.text)
+  // No thread record before the interrupt: nothing is stopped.
+  live.set('mcp:stop5', { title: 'No record', status: 'running', activeRunId: 'run-s5', pendingRequestCount: 0, archived: false })
+  t3.interrupt.length = 0
+  process.env.T3_FAKE_NO_THREAD = '1'
+  const noRec = await call('t3_thread_stop', { thread: 'mcp:stop5' })
+  delete process.env.T3_FAKE_NO_THREAD
+  check(noRec.isError && /nothing was stopped/.test(noRec.text) && t3.interrupt.length === 0, 'a missing thread record stops nothing', noRec.text)
+  check(t3.issued.every(tok => t3.revoked.includes(tok)), 'every stop credential is revoked', JSON.stringify(t3))
+  // Reset the credential tally the settle checks count from.
+  t3.issued.length = 0
+  t3.revoked.length = 0
+
   // Settle: refused from the database for a busy thread, without the CLI.
   {
     const before = cliCalls().length
@@ -490,9 +556,10 @@ ${JSON.stringify(lastCli())}`)
   const roStart = await call('t3_thread_start', { project: 'Alpha App', message: 'x' })
   const roSend = await call('t3_thread_send', { thread: 'Fix login bug', message: 'x' })
   const roSettle = await call('t3_thread_settle', { thread: 'Redesign homepage' })
+  const roStop = await call('t3_thread_stop', { thread: 'Fix login bug' })
   const roList = await call('t3_thread_list', {})
-  check(roStart.isError && roSend.isError && roSettle.isError && /read-only/.test(roSettle.text) && cliCalls().length === callsBefore,
-    'read-only refuses start, send and settle without running the CLI', roSettle.text)
+  check(roStart.isError && roSend.isError && roSettle.isError && roStop.isError && /read-only/.test(roStop.text) && cliCalls().length === callsBefore,
+    'read-only refuses start, send, settle and stop without running the CLI', roStop.text)
   check(!roList.isError, 'read-only still lists')
   delete process.env.CLAUDE_REMOTE_MCP_READONLY
 
@@ -500,7 +567,7 @@ ${JSON.stringify(lastCli())}`)
   const log = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
   const tools = new Set(log.map(e => e.tool))
   check(
-    ['t3_thread_list', 't3_thread_list.result', 't3_thread_start.result', 't3_thread_send.result', 't3_thread_send.error', 't3_thread_show.result', 't3_thread_settle.result', 't3_thread_settle.error', 't3_thread_settle.revoke_failed'].every(t => tools.has(t)),
+    ['t3_thread_list', 't3_thread_list.result', 't3_thread_start.result', 't3_thread_send.result', 't3_thread_send.error', 't3_thread_show.result', 't3_thread_settle.result', 't3_thread_settle.error', 't3_thread_settle.revoke_failed', 't3_thread_stop', 't3_thread_stop.result', 't3_thread_stop.error'].every(t => tools.has(t)),
     'calls, results and errors are logged',
     [...tools].join(', '),
   )
