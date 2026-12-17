@@ -12,7 +12,10 @@
 //     credential that is always revoked, and refuses a busy thread;
 //   - stop interrupts only a thread T3 shows running or waiting, through the
 //     same one-time credential, and says stopped only once T3 shows no run;
-//   - read-only mode refuses start, send, settle and stop; every call is logged.
+//   - steer puts the message into a running turn and nothing else: it says
+//     steered only when T3 does, not sent only when that is certain, and
+//     unconfirmed when the reply is slow, lost or ambiguous;
+//   - read-only mode refuses start, send, steer, settle and stop; every call is logged.
 //
 //   npm run build && node scripts/check-t3.mjs
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
@@ -53,7 +56,7 @@ if (group === 'thread' && verb === 'list') {
   if (process.env.T3_FAKE_START_PLAIN) console.log('Started a thread.')
   else console.log(JSON.stringify({ threadId: 'thr-new' }))
 } else if (group === 'auth' && verb === 'session') {
-  console.log(JSON.stringify({ sessionId: 'sess-1', token: 'approver-token', role: 'owner' }))
+  console.log(process.env.T3_FAKE_NO_SESSION ? '{}' : JSON.stringify({ sessionId: 'sess-1', token: 'approver-token', role: 'owner' }))
 } else if (group === 'thread' && verb === 'send') {
   if (args.includes('missing:thread')) { console.log('Thread missing:thread was not found.'); process.exit(1) }
   console.log(JSON.stringify({ ok: true }))
@@ -126,7 +129,7 @@ if (process.platform === 'win32') {
 }
 
 // A fake T3 server: the OAuth endpoints for MCP clients, and /mcp with the
-// orchestrator tools settling and stopping use, backed by `live`.
+// orchestrator tools settling, stopping and steering use, backed by `live`.
 const live = new Map([
   ['thr-a2', { title: 'Write release notes', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
   ['thr-c1', { title: 'Review: PR 4', status: 'running', activeRunId: 'run-x', pendingRequestCount: 0, archived: false }],
@@ -135,7 +138,7 @@ const live = new Map([
   ['thr-d1', { title: 'Tidy docs', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
   ['mcp:old', { title: 'Old settled one', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: true }],
 ])
-const t3 = { issued: [], revoked: [], organize: [], interrupt: [], challenges: new Map(), codes: new Map() }
+const t3 = { issued: [], revoked: [], organize: [], interrupt: [], send: [], challenges: new Map(), codes: new Map() }
 const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
 const { StreamableHTTPServerTransport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js')
 const { z } = await import('zod')
@@ -168,6 +171,15 @@ const fakeMcp = () => {
     if (process.env.T3_FAKE_READ_FAIL_AFTER_INTERRUPT) process.env.T3_FAKE_NO_THREAD = '1'
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: { interrupted: true } }
   })
+  mcp.registerTool('t3_thread_send', { inputSchema: { threadId: z.string(), message: z.string(), mode: z.string().optional(), clientRequestId: z.string().optional() } }, async args => {
+    t3.send.push(args)
+    const delivery = process.env.T3_FAKE_SEND_DELIVERY ?? 'steered'
+    const code = process.env.T3_FAKE_SEND_ERROR
+    const delay = Number(process.env.T3_FAKE_SEND_DELAY_MS || 0)
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+    if (code) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ _tag: 'OrchestratorMcpFailure', code, message: code === 'thread_not_sendable' ? `Thread ${args.threadId} has no running turn that can be steered.` : 'It went wrong.' }) }] }
+    return { content: [{ type: 'text', text: 'ok' }], structuredContent: { threadId: args.threadId, messageId: 'msg-1', runId: 'run-1', status: 'running', ...(delivery ? { delivery } : {}), read: false } }
+  })
   return mcp
 }
 const readBody = req => new Promise(resolve => { let b = ''; req.setEncoding('utf8'); req.on('data', c => (b += c)); req.on('end', () => resolve(b)) })
@@ -178,6 +190,10 @@ const fakeT3 = http.createServer(async (req, res) => {
   if (url.pathname === '/mcp') {
     if (!t3.issued.includes(bearer) || t3.revoked.includes(bearer)) return sendJson(res, 401, { error: 'invalid_token' })
     const body = JSON.parse((await readBody(req)) || 'null')
+    if (process.env.T3_FAKE_SEND_DROP && body?.method === 'tools/call' && body.params.name === 't3_thread_send') {
+      t3.send.push(body.params.arguments)
+      return req.socket.destroy()
+    }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
     await fakeMcp().connect(transport)
     return transport.handleRequest(req, res, body)
@@ -471,6 +487,115 @@ ${JSON.stringify(lastCli())}`)
   delete process.env.T3_FAKE_NO_THREAD
   check(noRec.isError && /nothing was stopped/.test(noRec.text) && t3.interrupt.length === 0, 'a missing thread record stops nothing', noRec.text)
   check(t3.issued.every(tok => t3.revoked.includes(tok)), 'every stop credential is revoked', JSON.stringify(t3))
+  // Steer: the instructions say when to steer, send and stop.
+  check(/t3_thread_steer puts the user's message into the turn a thread is running now/.test(instructions) && /t3_thread_send when it can wait/.test(instructions),
+    'the instructions say when to steer and when to send')
+  const steerCall = (thread, text = 'use the blue one') => call('t3_thread_steer', { thread, message: text })
+  const steerLog = tool => readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(e => e.tool === tool)
+  // The log is appended in the background: wait for the line, up to `ms`.
+  const steerLogged = async (tool, match = () => true, ms = 3_000) => {
+    const until = Date.now() + ms
+    while (!steerLog(tool).some(match) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 50))
+    return steerLog(tool).filter(match)
+  }
+  const NOT_SENT = /not sent/i
+  // Finished, or waiting on an answer, in the database: no CLI or T3 call.
+  {
+    const before = cliCalls().length
+    const issued = t3.issued.length
+    const done = await steerCall('release notes')
+    check(!done.isError && /state=idle thread=thr-a2/.test(done.text) && /SPEAK: Write release notes is not working right now, so your message was not sent\.$/m.test(done.text) && /t3_thread_send/.test(done.text),
+      'steer of a finished thread sends nothing and points to t3_thread_send', done.text)
+    const asking = await steerCall('Redesign homepage')
+    check(!asking.isError && /state=waiting thread=thr-b1/.test(asking.text) && /waiting on an answer from you, so your message was not sent/.test(speakOf(asking.text)),
+      'steer of a thread the database shows waiting on an answer sends nothing', asking.text)
+    check(cliCalls().length === before && t3.issued.length === issued && t3.send.length === 0, 'neither of those makes a CLI or T3 call')
+  }
+  // A running thread: one send in steer mode, the message byte for byte.
+  const liveThread = (id, title, more = {}) => live.set(id, { title, status: 'running', activeRunId: `run-${id}`, pendingRequestCount: 0, archived: false, ...more })
+  liveThread('mcp:steer1', 'Paint the shed')
+  const steered = await steerCall('mcp:steer1', message)
+  check(!steered.isError && /state=steered thread=mcp:steer1/.test(steered.text) && /^Steered Paint the shed/.test(speakOf(steered.text)) && !/mcp:|thr-/.test(speakOf(steered.text)),
+    'steer of a running thread reports steered, with no ids spoken', steered.text)
+  check(JSON.stringify(t3.send) === JSON.stringify([{ threadId: 'mcp:steer1', message, mode: 'steer' }]),
+    'steer calls T3 send once, in steer mode, with the message byte-identical', JSON.stringify(t3.send))
+  check(t3.issued.every(tok => t3.revoked.includes(tok)), 'the steer credential is revoked')
+  // T3 took it some other way: named as what it is, never as steered.
+  for (const [delivery, said] of [['queued', /queued/], ['started', /started a new turn/], ['restarted', /restarted/], ['', /did not say/]]) {
+    process.env.T3_FAKE_SEND_DELIVERY = delivery
+    const other = await steerCall('mcp:steer1')
+    delete process.env.T3_FAKE_SEND_DELIVERY
+    check(!other.isError && /state=sent /.test(other.text) && other.text.includes(`delivery=${delivery || 'unknown'}`) && said.test(speakOf(other.text)) && !/^Steered/.test(speakOf(other.text)) && /Do not send it again/.test(other.text),
+      `a "${delivery || 'missing'}" delivery is not called steered`, other.text)
+  }
+  // T3's live state shows no turn to steer: nothing is sent.
+  t3.send.length = 0
+  liveThread('mcp:steer-idle', 'Quiet one', { status: 'completed', activeRunId: null })
+  for (const id of ['mcp:old', 'mcp:steer-idle']) {
+    const quietOne = await steerCall(id)
+    check(/state=idle/.test(quietOne.text) && NOT_SENT.test(speakOf(quietOne.text)), `steer of ${id === 'mcp:old' ? 'a settled' : 'an idle'} thread in T3 sends nothing`, quietOne.text)
+  }
+  liveThread('mcp:steer-ask', 'Asking again', { pendingRequestCount: 1 })
+  const asked = await steerCall('mcp:steer-ask')
+  check(/state=waiting/.test(asked.text) && /waiting on an answer from you/.test(speakOf(asked.text)), 'steer of a running thread with a pending question sends nothing', asked.text)
+  for (const [status, activeRunId] of [['queued', null], ['starting', 'run-n'], ['preparing', 'run-n'], ['waiting', 'run-n'], ['waiting', null]]) {
+    liveThread('mcp:steer-none', 'Not yet', { status, activeRunId })
+    const none = await steerCall('mcp:steer-none')
+    check(/state=no_turn/.test(none.text) && none.text.includes(`status=${status}`) && NOT_SENT.test(speakOf(none.text)), `steer of a ${status} thread (${activeRunId ? 'with' : 'without'} a run id) sends nothing`, none.text)
+  }
+  check(t3.send.length === 0, 'none of those reached T3 send', JSON.stringify(t3.send))
+  // The turn ends between the read and the send: T3 refuses, so it was not sent.
+  process.env.T3_FAKE_SEND_ERROR = 'thread_not_sendable'
+  const ended = await steerCall('mcp:steer1')
+  check(!ended.isError && /state=no_turn/.test(ended.text) && NOT_SENT.test(speakOf(ended.text)), 'a turn that ended just before the steer is reported as not sent', ended.text)
+  process.env.T3_FAKE_SEND_ERROR = 'invalid_request'
+  const invalid = await steerCall('mcp:steer1')
+  check(invalid.isError && /T3 said: /.test(invalid.text) && NOT_SENT.test(invalid.text), 'another refusal before sending is an error that says it was not sent', invalid.text)
+  // An error T3 can raise after it took the message, and a lost reply: unconfirmed.
+  const unconfirmed = r => !r.isError && /state=unconfirmed/.test(r.text) && !NOT_SENT.test(r.text) && /Do not send it again/.test(r.text) && /t3_thread_show/.test(r.text) && !/^Steered/.test(speakOf(r.text))
+  process.env.T3_FAKE_SEND_ERROR = 'orchestration_error'
+  const ambiguousError = await steerCall('mcp:steer1')
+  delete process.env.T3_FAKE_SEND_ERROR
+  check(unconfirmed(ambiguousError), 'an error T3 may raise after taking the message is unconfirmed', ambiguousError.text)
+  t3.send.length = 0
+  process.env.T3_FAKE_SEND_DROP = '1'
+  const dropped = await steerCall('mcp:steer1')
+  delete process.env.T3_FAKE_SEND_DROP
+  check(unconfirmed(dropped) && t3.send.length === 1, 'a connection lost after the send is unconfirmed, and nothing is resent', dropped.text)
+  check(t3.issued.every(tok => t3.revoked.includes(tok)), 'every steer credential is revoked, refusals and lost replies included', JSON.stringify(t3))
+  // A reply slower than the budget: unconfirmed at the cap, the outcome logged late.
+  t3.send.length = 0
+  process.env.T3_CLI_TIMEOUT_MS = '6000'
+  process.env.T3_FAKE_SEND_DELAY_MS = '10000'
+  const st0 = Date.now()
+  const slowSteer = await steerCall('mcp:steer1')
+  const slowSteerMs = Date.now() - st0
+  delete process.env.T3_CLI_TIMEOUT_MS
+  delete process.env.T3_FAKE_SEND_DELAY_MS
+  check(unconfirmed(slowSteer) && slowSteerMs < 7500, `a slow steer is unconfirmed at the cap (${slowSteerMs}ms)`, slowSteer.text)
+  const [steerLate] = await steerLogged('t3_thread_steer.late', undefined, 20_000)
+  check(steerLate?.ok === true && steerLate.delivery === 'steered' && t3.send.length === 1 && t3.issued.every(tok => t3.revoked.includes(tok)),
+    'the slow steer was not cut off, its delivery is logged late, and its credential is revoked', JSON.stringify(steerLate))
+  // Failures before the send say so.
+  t3.send.length = 0
+  process.env.T3_FAKE_NO_THREAD = '1'
+  const noState = await steerCall('mcp:steer1')
+  delete process.env.T3_FAKE_NO_THREAD
+  const unknown = await steerCall('mcp:nowhere')
+  process.env.T3_FAKE_NO_SESSION = '1'
+  const noSession = await steerCall('mcp:steer1')
+  delete process.env.T3_FAKE_NO_SESSION
+  check([noState, unknown, noSession].every(r => r.isError && NOT_SENT.test(r.text)) && /nothing was steered/.test(noSession.text) && t3.send.length === 0,
+    'a failure before the send is an error that says the message was not sent', `${noState.text}\n${unknown.text}\n${noSession.text}`)
+  // A revoke that fails twice is named and logged; the steer still stands.
+  process.env.T3_FAKE_REVOKE_FAIL = '1'
+  const steerRevoke = await steerCall('mcp:steer1')
+  delete process.env.T3_FAKE_REVOKE_FAIL
+  check(/state=steered/.test(steerRevoke.text) && /could not be revoked/.test(steerRevoke.text) && (await steerLogged('t3_thread_steer.revoke_failed')).length === 1,
+    'a failed steer revoke is named in the result and logged', steerRevoke.text)
+  await steerCall('mcp:steer1', 'y'.repeat(5000))
+  const [longSteer] = await steerLogged('t3_thread_steer', e => e.message.startsWith('yyy'))
+  check(longSteer?.message.length <= 200, 'the logged message is shortened', JSON.stringify(longSteer))
   // Reset the credential tally the settle checks count from.
   t3.issued.length = 0
   t3.revoked.length = 0
@@ -557,9 +682,10 @@ ${JSON.stringify(lastCli())}`)
   const roSend = await call('t3_thread_send', { thread: 'Fix login bug', message: 'x' })
   const roSettle = await call('t3_thread_settle', { thread: 'Redesign homepage' })
   const roStop = await call('t3_thread_stop', { thread: 'Fix login bug' })
+  const roSteer = await call('t3_thread_steer', { thread: 'Fix login bug', message: 'x' })
   const roList = await call('t3_thread_list', {})
-  check(roStart.isError && roSend.isError && roSettle.isError && roStop.isError && /read-only/.test(roStop.text) && cliCalls().length === callsBefore,
-    'read-only refuses start, send, settle and stop without running the CLI', roStop.text)
+  check(roStart.isError && roSend.isError && roSettle.isError && roStop.isError && roSteer.isError && /read-only/.test(roSteer.text) && /steered/.test(roSteer.text) && cliCalls().length === callsBefore,
+    'read-only refuses start, send, steer, settle and stop without running the CLI', roSteer.text)
   check(!roList.isError, 'read-only still lists')
   delete process.env.CLAUDE_REMOTE_MCP_READONLY
 
@@ -567,7 +693,7 @@ ${JSON.stringify(lastCli())}`)
   const log = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
   const tools = new Set(log.map(e => e.tool))
   check(
-    ['t3_thread_list', 't3_thread_list.result', 't3_thread_start.result', 't3_thread_send.result', 't3_thread_send.error', 't3_thread_show.result', 't3_thread_settle.result', 't3_thread_settle.error', 't3_thread_settle.revoke_failed', 't3_thread_stop', 't3_thread_stop.result', 't3_thread_stop.error'].every(t => tools.has(t)),
+    ['t3_thread_list', 't3_thread_list.result', 't3_thread_start.result', 't3_thread_send.result', 't3_thread_send.error', 't3_thread_show.result', 't3_thread_settle.result', 't3_thread_settle.error', 't3_thread_settle.revoke_failed', 't3_thread_steer', 't3_thread_steer.result', 't3_thread_steer.error', 't3_thread_stop', 't3_thread_stop.result', 't3_thread_stop.error'].every(t => tools.has(t)),
     'calls, results and errors are logged',
     [...tools].join(', '),
   )

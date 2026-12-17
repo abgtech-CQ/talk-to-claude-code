@@ -213,6 +213,7 @@ HTTP mode binds `127.0.0.1:8787/mcp` by default and refuses to start without
 | `t3_thread_send` | Sends a message to a T3 Code thread, named by its title |
 | `t3_thread_show` | A T3 Code thread's status and latest reply |
 | `t3_thread_settle` | Settles a T3 Code thread once its job is done, so it leaves the list (refuses a busy one) |
+| `t3_thread_steer` | Puts a message into a T3 Code thread's running turn, without stopping it |
 | `t3_thread_stop` | Stops a T3 Code thread's running turn, named by its title (leaves an idle one alone) |
 | `read_file` | Reads one text file under the files root (`C:\git` by default), with line numbers |
 | `list_files` | Lists a folder under the files root, optionally recursive and filtered by a glob |
@@ -417,6 +418,20 @@ projects match by title or folder name, threads by title, and ids work too.
   step, not proof the user said yes: the model asks the question, but nothing stops it sending the
   code back on its own. Codes last five minutes and work once.
 - `t3_thread_send` sends to a thread. A busy thread takes it as its next turn.
+- `t3_thread_steer` puts the message into the turn a thread is running now, through T3's own
+  `t3_thread_send` with `mode: "steer"`. The result says what happened to the message:
+
+  | State | Meaning |
+  |---|---|
+  | `steered` | T3 said it steered the running turn |
+  | `sent` | T3 took the message another way, named in `delivery` (`queued`, `started`, `restarted`, or `unknown`) |
+  | `idle` | Not sent: the thread is finished, idle or settled |
+  | `waiting` | Not sent: the thread is waiting on an answer, and a steer is never used as that answer |
+  | `no_turn` | Not sent: the turn has not started, the thread waits on background work, or T3 refused the steer (for example, because the turn had just ended) |
+  | `unconfirmed` | T3's reply was slow, lost or unclear, so the message may have arrived. Check with `t3_thread_show` before sending again |
+
+  T3 cannot be told which turn to steer, so the message reaches whichever turn is running when it
+  arrives.
 - `t3_thread_show` returns the thread's status and the first line of its latest reply as the
   SPEAK line, with recent messages below it for the client.
 - `t3_thread_settle` settles a thread once its job is done, so it leaves the list. The assistant is told to use it only
@@ -437,7 +452,7 @@ The CLI was measured at 13 to 32 seconds per call under load, so a write that is
 at the call's ceiling is left to finish rather than cut off: the call returns `state=pending`,
 and the outcome is logged as `t3_thread_start.late` or `t3_thread_send.late`. The message always
 travels on the CLI's stdin, never on a command line. `CLAUDE_REMOTE_MCP_READONLY=1` refuses start,
-send, settle and stop.
+send, steer, settle and stop.
 
 Settling has no T3 CLI command, so it goes through T3's own MCP endpoint (`/mcp` on the running
 server, the endpoint the CLI itself uses for `thread send`) and calls T3's `t3_thread_organize`
@@ -454,6 +469,13 @@ pending or the call failed with an error. A settle still running at the ceiling 
 
 Stopping uses the same path and the same one-time credential, revoked when the stop finishes. A
 revoke that fails twice is logged as `t3_thread_stop.revoke_failed` and named in the result.
+
+Steering uses the same path too, because the CLI's `thread send` has no steer option. A steer still
+running at the ceiling is left to finish: the call returns `state=unconfirmed`, and the outcome is
+logged as `t3_thread_steer.late` with T3's `delivery`. The credential is revoked when the steer
+finishes. A revoke that fails twice is logged as `t3_thread_steer.revoke_failed`, and named in the
+result unless the steer was still running or the call failed with an error. The `delivery` values and
+refusal codes are T3 internals (checked against T3 0.1.15), so check steering after a T3 upgrade.
 
 | Variable | Default |
 |---|---|
