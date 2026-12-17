@@ -138,7 +138,7 @@ const live = new Map([
   ['thr-d1', { title: 'Tidy docs', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
   ['mcp:old', { title: 'Old settled one', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: true }],
 ])
-const t3 = { issued: [], revoked: [], organize: [], interrupt: [], send: [], challenges: new Map(), codes: new Map() }
+const t3 = { issued: [], revoked: [], organize: [], interrupt: [], send: [], held: [], challenges: new Map(), codes: new Map() }
 const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
 const { StreamableHTTPServerTransport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js')
 const { z } = await import('zod')
@@ -194,6 +194,7 @@ const fakeT3 = http.createServer(async (req, res) => {
       t3.send.push(body.params.arguments)
       return req.socket.destroy()
     }
+    if (process.env.T3_FAKE_HOLD_INITIALIZED && body?.method === 'notifications/initialized') return void t3.held.push(res)
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
     await fakeMcp().connect(transport)
     return transport.handleRequest(req, res, body)
@@ -552,7 +553,7 @@ ${JSON.stringify(lastCli())}`)
   const invalid = await steerCall('mcp:steer1')
   check(invalid.isError && /T3 said: /.test(invalid.text) && NOT_SENT.test(invalid.text), 'another refusal before sending is an error that says it was not sent', invalid.text)
   // An error T3 can raise after it took the message, and a lost reply: unconfirmed.
-  const unconfirmed = r => !r.isError && /state=unconfirmed/.test(r.text) && !NOT_SENT.test(r.text) && /Do not send it again/.test(r.text) && /t3_thread_show/.test(r.text) && !/^Steered/.test(speakOf(r.text))
+  const unconfirmed = r => !r.isError && /state=unconfirmed/.test(r.text) && !NOT_SENT.test(r.text) && !/went out/.test(r.text) && /Do not send it again/.test(r.text) && /t3_thread_show/.test(r.text) && !/^Steered/.test(speakOf(r.text))
   process.env.T3_FAKE_SEND_ERROR = 'orchestration_error'
   const ambiguousError = await steerCall('mcp:steer1')
   delete process.env.T3_FAKE_SEND_ERROR
@@ -587,6 +588,48 @@ ${JSON.stringify(lastCli())}`)
   delete process.env.T3_FAKE_NO_SESSION
   check([noState, unknown, noSession].every(r => r.isError && NOT_SENT.test(r.text)) && /nothing was steered/.test(noSession.text) && t3.send.length === 0,
     'a failure before the send is an error that says the message was not sent', `${noState.text}\n${unknown.text}\n${noSession.text}`)
+  // T3 answers `initialize` and then stalls: the call still ends in time, with the credential revoked.
+  {
+    const rejections = []
+    const onRejection = err => rejections.push(String(err))
+    process.on('unhandledRejection', onRejection)
+    process.env.T3_CLI_TIMEOUT_MS = '4000'
+    process.env.T3_FAKE_HOLD_INITIALIZED = '1'
+    const started = Date.now()
+    const pending = steerCall('mcp:steer1')
+    const stalled = await Promise.race([pending, new Promise(resolve => setTimeout(() => resolve(undefined), 8_000))])
+    const ms = Date.now() - started
+    const revoked = t3.issued.every(tok => t3.revoked.includes(tok))
+    delete process.env.T3_FAKE_HOLD_INITIALIZED
+    delete process.env.T3_CLI_TIMEOUT_MS
+    check(t3.held.length === 1 && stalled?.isError && NOT_SENT.test(stalled.text) && ms < 5_500 && t3.send.length === 0,
+      `a T3 that stalls while connecting ends the steer at the cap, not sent (${ms}ms)`, stalled?.text ?? 'still pending')
+    check(revoked, 'the credential of a stalled connect is revoked by the time the call returns')
+    for (const res of t3.held.splice(0)) res.destroy()
+    await pending
+    await new Promise(resolve => setTimeout(resolve, 100))
+    process.off('unhandledRejection', onRejection)
+    check(rejections.length === 0, 'the abandoned connect leaves no unhandled rejection', rejections.join('\n'))
+    t3.send.length = 0
+  }
+  // A cancelled newest run can sit over a running one (T3 does this when a
+  // queued message is steered in), so the database is not proof of idle.
+  {
+    const db = new DatabaseSync(dbFile)
+    db.prepare('insert into orchestration_v2_projection_threads values (?, ?, ?, ?, null, null, ?)').run('thr-over', '11111111-1111-4111-8111-111111111111',
+      'Paint the fence', '2026-12-10T10:00:00Z', JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: null }))
+    const run = db.prepare('insert into orchestration_v2_projection_runs values (?, ?, ?, ?)')
+    run.run('o1', 'thr-over', 1, 'running')
+    run.run('o2', 'thr-over', 2, 'cancelled')
+    liveThread('thr-over', 'Paint the fence', { activeRunId: 'o1' })
+    const overSteer = await steerCall('Paint the fence')
+    check(/state=steered thread=thr-over/.test(overSteer.text) && t3.send.length === 1, 'steer reads a thread with a cancelled newest run live, and steers it', overSteer.text)
+    const overStop = await call('t3_thread_stop', { thread: 'Paint the fence' })
+    check(/state=stopped thread=thr-over/.test(overStop.text) && t3.interrupt.at(-1)?.threadId === 'thr-over', 'stop reads a thread with a cancelled newest run live, and stops it', overStop.text)
+    db.exec("delete from orchestration_v2_projection_threads where thread_id = 'thr-over'; delete from orchestration_v2_projection_runs where thread_id = 'thr-over'")
+    db.close()
+    live.delete('thr-over')
+  }
   // A revoke that fails twice is named and logged; the steer still stands.
   process.env.T3_FAKE_REVOKE_FAIL = '1'
   const steerRevoke = await steerCall('mcp:steer1')

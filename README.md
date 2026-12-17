@@ -441,10 +441,12 @@ projects match by title or folder name, threads by title, and ids work too.
 - `t3_thread_stop` stops a thread's running turn through T3's `t3_thread_interrupt`. The assistant
   is told to use it only when the user asks to stop a thread. A thread whose last run has ended
   (from the database) or that T3 shows idle or settled is left alone: `state=idle`, nothing to
-  stop. A thread that is working, queued, starting or waiting on an answer is interrupted (for a
-  waiting one, the waiting turn is what stops, and the spoken line says it was waiting). T3's
-  state is then read again for up to five seconds: `state=stopped` only once T3 shows no run
-  going, otherwise `state=stopping` (the stop was sent but not yet confirmed).
+  stop. A cancelled last run is not taken as ended, because T3 cancels a queued run when it steers
+  that message into a turn still going, so T3's live state decides. A thread that is working,
+  queued, starting or waiting on an answer is interrupted (for a waiting one, the waiting turn is
+  what stops, and the spoken line says it was waiting). T3's state is then read again for up to
+  five seconds: `state=stopped` only once T3 shows no run going, otherwise `state=stopping` (the
+  stop was sent but not yet confirmed).
 
 Reads (names, lists, show) come from T3's state database, opened read-only, and answer in well
 under a second. Writes (start, send) go through the T3 CLI, which talks to the running T3 server.

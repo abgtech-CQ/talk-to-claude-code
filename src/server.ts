@@ -1300,8 +1300,12 @@ async function loggedCall(
   }
 }
 
-/** Run statuses that mean the last run has ended. */
-const FINISHED = new Set(['completed', 'failed', 'interrupted', 'cancelled'])
+/**
+ * Newest-run statuses that mean no run is going. `cancelled` is left out: T3
+ * also cancels a queued run when it steers that message into an earlier run,
+ * which is still going. Such a thread is read live.
+ */
+const FINISHED = new Set(['completed', 'failed', 'interrupted'])
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
@@ -1782,8 +1786,8 @@ function registerT3Tools(server: McpServer): void {
               text:
                 `[t3 state=unconfirmed thread=${target.id}]\n` +
                 `SPEAK: T3 did not confirm your message to ${name}; it may still have arrived.\n\n` +
-                `The message went out, but T3 did not confirm it (${reason}). Do not send it again, as a steer or ` +
-                `with t3_thread_send: it could arrive twice. Check with ${check} in a minute.${revokeNote}`,
+                `The message may have gone out, but T3 did not confirm it (${reason}). Do not send it again, ` +
+                `as a steer or with t3_thread_send: it could arrive twice. Check with ${check} in a minute.${revokeNote}`,
               state: 'unconfirmed',
               extra,
             }

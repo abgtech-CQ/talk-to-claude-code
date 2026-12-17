@@ -685,16 +685,28 @@ async function openT3Mcp(
     }
     return error
   }
+  // The SDK's own timeout covers only `initialize`, not the notification it
+  // sends next, so the whole connect is timed here. `release` closes the
+  // client, which ends an abandoned connect.
+  let timer: NodeJS.Timeout | undefined
   try {
-    await client.connect(
-      new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
-        requestInit: { headers: { authorization: `Bearer ${credential}` } },
+    const timeoutMs = left()
+    await Promise.race([
+      client.connect(
+        new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
+          requestInit: { headers: { authorization: `Bearer ${credential}` } },
+        }),
+        { timeout: timeoutMs },
+      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('T3 did not finish connecting in time.')), timeoutMs)
       }),
-      { timeout: left() },
-    )
+    ])
   } catch (err) {
     await release()
     throw err
+  } finally {
+    clearTimeout(timer)
   }
   return { client, left, release }
 }
@@ -864,7 +876,8 @@ export interface SteerResult {
 /**
  * The refusals T3 makes before it takes a message. `orchestration_error` is
  * left out on purpose: T3 can raise it after taking the message, while reading
- * the result back. A code not listed here counts as unconfirmed too.
+ * the result back. For a code not listed here, it is not known whether T3 took
+ * the message, so it counts as unconfirmed too.
  */
 const REFUSED_UNSENT = new Set([
   'capability_denied',
