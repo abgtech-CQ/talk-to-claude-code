@@ -17,6 +17,7 @@ import {
 import { brief, logCall } from './log.js'
 import {
   settleThread,
+  steerThread,
   stopThread,
   checkId,
   isBusy,
@@ -719,6 +720,9 @@ export function createServer(): McpServer {
         't3_thread_settle settles a thread once its job is done, so it leaves the list: use it only after ' +
         't3_thread_show shows the thread is done and its job is really complete; it leaves a thread that ' +
         'is working or waiting on an answer as it is. ' +
+        "t3_thread_steer puts the user's message into the turn a thread is running now, without stopping it: use it " +
+        'when the user wants to change or add to what the thread is doing right now, and t3_thread_send when it can wait ' +
+        'for the next turn or the thread is not working. ' +
         "t3_thread_stop stops a thread's running turn: use it only when the user asks to stop a thread. " +
         'Refer to projects and threads by name. A start in a new worktree needs the user\'s spoken yes: the first ' +
         'call only asks, and you call again with its code once they say yes.\n\n' +
@@ -1262,7 +1266,7 @@ const logLate = (tool: string, detail: Record<string, unknown>) => (outcome: Lat
 
 function assertT3Writable(): void {
   if (isReadOnly()) {
-    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). No T3 thread can be started, messaged, stopped or settled.')
+    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). No T3 thread can be started, messaged, steered, stopped or settled.')
   }
 }
 
@@ -1296,8 +1300,12 @@ async function loggedCall(
   }
 }
 
-/** Run statuses that mean the last run has ended. */
-const FINISHED = new Set(['completed', 'failed', 'interrupted', 'cancelled'])
+/**
+ * Newest-run statuses that mean no run is going. `cancelled` is left out: T3
+ * also cancels a queued run when it steers that message into an earlier run,
+ * which is still going. Such a thread is read live.
+ */
+const FINISHED = new Set(['completed', 'failed', 'interrupted'])
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
@@ -1344,6 +1352,7 @@ function registerT3Tools(server: McpServer): void {
             `SPEAK: ${plural(rows.length, 'open thread')} ${scope}: ${spoken}${more}.\n\n` +
             `${lines.join('\n')}\n\n` +
             '(For you, not to read aloud. Check on one with t3_thread_show; message one with t3_thread_send; ' +
+              'steer one that is working with t3_thread_steer; ' +
               'settle one whose job is done with t3_thread_settle.)',
           state: 'listed',
           extra: { count: rows.length, scope: target ? 'project' : 'all' },
@@ -1479,7 +1488,8 @@ function registerT3Tools(server: McpServer): void {
       description:
         ROUTING_RULE +
         'Send the user\'s message to a T3 Code thread, named by its title, and return at once. A busy ' +
-        'thread takes it as its next turn; nothing is interrupted. Check on it with t3_thread_show.',
+        'thread takes it as its next turn; nothing is interrupted. To change or add to what it is doing right ' +
+        'now, use t3_thread_steer instead. Check on it with t3_thread_show.',
       inputSchema: {
         thread: z.string().min(1).describe('Thread title (or id).'),
         message: z.string().min(1).describe(VERBATIM),
@@ -1674,6 +1684,142 @@ function registerT3Tools(server: McpServer): void {
               state: 'settled',
               extra,
             }
+        }
+      })
+    },
+  )
+
+  server.registerTool(
+    't3_thread_steer',
+    {
+      title: 'Steer a running T3 Code thread',
+      description:
+        ROUTING_RULE +
+        "Put the user's message into the turn a T3 Code thread is running now, named by its title. The agent " +
+        'reads it while it works, and nothing is stopped. Use it when the user wants to change or add to what ' +
+        'the thread is doing right now; use t3_thread_send when the message can wait for its next turn. A ' +
+        'thread that is not working, has not started its turn, or is waiting on an answer is sent nothing.',
+      inputSchema: {
+        thread: z.string().min(1).describe('Thread title (or id).'),
+        message: z.string().min(1).describe(VERBATIM),
+        project: z.string().optional().describe('Project name, to narrow the thread lookup.'),
+      },
+    },
+    async ({ thread, message, project }) => {
+      describeClientOnce(server)
+      return loggedCall('t3_thread_steer', { thread, project, message: brief(message) }, async startedAt => {
+        assertT3Writable()
+        const projectId = project ? (await resolveProject(project)).id : undefined
+        const target = await resolveThread(thread, projectId)
+        const check = `t3_thread_show thread="${target.id}"`
+        const sendInstead = 'If the user wants it sent anyway, t3_thread_send sends it as a normal message.'
+        const notSent = (
+          state: 'idle' | 'waiting' | 'no_turn',
+          why: string,
+          note: string,
+          extra: Record<string, unknown>,
+          fields = '',
+        ) => ({
+          text:
+            `[t3 state=${state} thread=${target.id}${fields}]\n` +
+            `SPEAK: ${why}, so your message was not sent.\n\n${note}`,
+          state,
+          extra: { thread: target.id, ...extra },
+        })
+        const idle = (name: string, extra: Record<string, unknown>, note = '') =>
+          notSent('idle', `${name} is not working right now`, `There is no turn to steer. ${sendInstead}${note}`, extra)
+        const waiting = (name: string, extra: Record<string, unknown>, note = '') =>
+          notSent(
+            'waiting',
+            `${name} is waiting on an answer from you`,
+            `A steer is never used as that answer. Read the question with ${check}.${note}`,
+            extra,
+          )
+        // The database answers in milliseconds: a thread that waits on an
+        // answer, or whose last run has ended, needs no CLI call or T3
+        // sign-in. Anything else is read live.
+        if (target.known && target.known.pendingRequests > 0) return waiting(target.title, { source: 'db' })
+        if (target.known && FINISHED.has(target.known.status ?? '')) {
+          return idle(target.title, { status: target.known.status, source: 'db' })
+        }
+        const result = await steerThread(target.id, message, {
+          timeoutMs: cliBudget(startedAt),
+          onLate: (outcome, delivery) =>
+            logLate('t3_thread_steer', { thread: target.id, ...(outcome.ok ? { delivery: delivery ?? 'unknown' } : {}) })(outcome),
+          onRevokeError: error => logCall('t3_thread_steer.revoke_failed', { thread: target.id, error: brief(error, 300) }),
+        })
+        const name = target.known ? target.title : (result.title ?? target.title)
+        const revokeNote = result.revokeError
+          ? `\n\nNote: the one-time T3 sign-in used for this could not be revoked (${brief(result.revokeError, 200)}). ` +
+            'It is logged as t3_thread_steer.revoke_failed.'
+          : ''
+        const extra = {
+          thread: target.id,
+          source: 't3',
+          ...(result.status ? { status: result.status } : {}),
+          ...(result.reason ? { reason: brief(result.reason, 300) } : {}),
+          ...(result.revokeError ? { revokeFailed: true } : {}),
+        }
+        const reason = result.reason ? brief(result.reason, 300) : ''
+        switch (result.outcome) {
+          case 'idle':
+            return idle(name, extra, revokeNote)
+          case 'waiting':
+            return waiting(name, extra, revokeNote)
+          case 'no_turn': {
+            // With a status, its live state showed no turn; without one, T3 refused the steer.
+            const why = !result.status
+              ? `${name} has no turn that can take it right now`
+              : result.status === 'waiting'
+                ? `${name} is between turns, waiting on background work`
+                : `${name} has not started its turn yet`
+            return notSent(
+              'no_turn',
+              why,
+              `${reason ? `T3 refused the steer: ${reason}\n` : ''}Check on it with ${check}. ${sendInstead}${revokeNote}`,
+              extra,
+              result.status ? ` status=${result.status}` : '',
+            )
+          }
+          case 'unconfirmed':
+            return {
+              text:
+                `[t3 state=unconfirmed thread=${target.id}]\n` +
+                `SPEAK: T3 did not confirm your message to ${name}; it may still have arrived.\n\n` +
+                `The message may have gone out, but T3 did not confirm it (${reason}). Do not send it again, ` +
+                `as a steer or with t3_thread_send: it could arrive twice. Check with ${check} in a minute.${revokeNote}`,
+              state: 'unconfirmed',
+              extra,
+            }
+          case 'sent': {
+            const delivery = result.delivery ?? 'unknown'
+            if (delivery === 'steered') {
+              return {
+                text:
+                  `[t3 state=steered thread=${target.id}]\n` +
+                  `SPEAK: Steered ${name}; it will read your message while it works.\n\n` +
+                  `Check on it with ${check}.${revokeNote}`,
+                state: 'steered',
+                extra,
+              }
+            }
+            const how =
+              delivery === 'queued'
+                ? 'but it was queued for its next turn, not steered'
+                : delivery === 'started'
+                  ? 'but it started a new turn instead of steering one'
+                  : delivery === 'restarted'
+                    ? 'but it restarted the turn instead of steering it'
+                    : 'but T3 did not say it was steered'
+            return {
+              text:
+                `[t3 state=sent thread=${target.id} delivery=${brief(delivery, 40)}]\n` +
+                `SPEAK: ${name} got your message, ${how}.\n\n` +
+                `T3 took the message. Do not send it again. Check on it with ${check}.${revokeNote}`,
+              state: 'sent',
+              extra: { ...extra, delivery: brief(delivery, 40) },
+            }
+          }
         }
       })
     },

@@ -23,8 +23,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
  * so list would include settled or child threads and show would say there is
  * no reply yet, with no error. Check those keys after a T3 upgrade.
  *
- * Settling and stopping a thread have no CLI command. They go through T3's own MCP endpoint,
- * the way the CLI itself sends messages: see `openT3Mcp`, `settleThread` and `stopThread`.
+ * The CLI cannot settle, stop or steer a thread. Those go through T3's own MCP endpoint, the way the
+ * CLI itself sends messages: see `openT3Mcp`, `settleThread`, `stopThread` and `steerThread`.
  *
  *   T3_CLI        the CLI to run (default ~/.t3/bin/t3.cmd on Windows)
  *   T3CODE_HOME   T3's data directory (default ~/.t3)
@@ -467,12 +467,13 @@ export async function resolveThread(ref: string, projectId?: string): Promise<Re
 }
 
 // ---------------------------------------------------------------------------
-// Settling and stopping, through T3's MCP endpoint.
+// Settling, stopping and steering, through T3's MCP endpoint.
 //
-// The CLI (v0.1.15) has no command for either. T3's own MCP tools do them:
-// `t3_thread_organize` (action "archive") settles and `t3_thread_interrupt`
-// stops a running turn, on the running server's
-// `/mcp`, which the CLI itself uses for `thread send`. That endpoint takes only
+// The CLI (v0.1.15) has no command to settle or stop, and its `thread send`
+// has no steer option. T3's own MCP tools do them: `t3_thread_organize`
+// (action "archive") settles, `t3_thread_interrupt` stops a running turn and
+// `t3_thread_send` (mode "steer") puts a message into one, on the running
+// server's `/mcp`, which the CLI itself uses for `thread send`. That endpoint takes only
 // MCP client credentials. One minted with `auth session issue --subject
 // mcp-client` is capped at approval-required, and T3 refuses it on a
 // full-access thread (runtime_mode_escalation_denied). So each call gets a
@@ -604,12 +605,27 @@ async function mcpCredential(origin: string, approver: string, left: () => numbe
   return token.access_token
 }
 
-/** Call one of T3's MCP tools; T3's own message on failure. */
+/** A failure one of T3's MCP tools reported, with T3's own code for it when it gave one. */
+class T3Refusal extends Error {
+  readonly code: string | undefined
+  constructor(body: string) {
+    super(`T3 said: ${t3Message(body)}`)
+    let code: unknown
+    try {
+      code = (JSON.parse(body) as { code?: unknown } | null)?.code
+    } catch {
+      // Not JSON: no code.
+    }
+    this.code = typeof code === 'string' ? code : undefined
+  }
+}
+
+/** Call one of T3's MCP tools; a `T3Refusal` with T3's own message when it fails. */
 async function callT3(client: Client, name: string, args: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
   const res = await client.callTool({ name, arguments: args }, undefined, { timeout: timeoutMs })
   const content = Array.isArray(res.content) ? (res.content as { type?: string; text?: string }[]) : []
   const text = content.find(c => c.type === 'text')?.text ?? ''
-  if (res.isError) throw new Error(`T3 said: ${t3Message(text)}`)
+  if (res.isError) throw new T3Refusal(text)
   if (res.structuredContent && typeof res.structuredContent === 'object') return res.structuredContent as Record<string, unknown>
   try {
     return JSON.parse(text) as Record<string, unknown>
@@ -626,6 +642,9 @@ interface T3Mcp {
   release: () => Promise<string | undefined>
 }
 
+/** What a T3 write did, for "so nothing was ...". */
+const PAST = { settle: 'settled', stop: 'stopped', steer: 'steered' }
+
 /**
  * A connection to T3's MCP endpoint with a one-time full-access credential:
  * a two-minute owner session from the CLI approves it. The caller must call
@@ -633,7 +652,7 @@ interface T3Mcp {
  * twice goes to `onRevokeError`.
  */
 async function openT3Mcp(
-  purpose: string,
+  purpose: keyof typeof PAST,
   options: { timeoutMs: number; onRevokeError: (error: string) => void },
 ): Promise<T3Mcp> {
   const deadline = Date.now() + options.timeoutMs
@@ -644,7 +663,7 @@ async function openT3Mcp(
     { timeoutMs: options.timeoutMs },
   )
   const approver = (parseJson(stdout) as { token?: unknown }).token
-  if (typeof approver !== 'string' || !approver) throw new Error(`T3 issued no session, so nothing was ${purpose === 'stop' ? 'stopped' : 'settled'}.`)
+  if (typeof approver !== 'string' || !approver) throw new Error(`T3 issued no session, so nothing was ${PAST[purpose]}.`)
   const credential = await mcpCredential(origin, approver, left)
 
   const client = new Client({ name: 'talk-to-claude-code', version: '1.0.0' })
@@ -666,17 +685,63 @@ async function openT3Mcp(
     }
     return error
   }
+  // The SDK's own timeout covers only `initialize`, not the notification it
+  // sends next, so the whole connect is timed here. `release` closes the
+  // client, which ends an abandoned connect.
+  let timer: NodeJS.Timeout | undefined
   try {
-    await client.connect(
-      new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
-        requestInit: { headers: { authorization: `Bearer ${credential}` } },
+    const timeoutMs = left()
+    await Promise.race([
+      client.connect(
+        new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
+          requestInit: { headers: { authorization: `Bearer ${credential}` } },
+        }),
+        { timeout: timeoutMs },
+      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('T3 did not finish connecting in time.')), timeoutMs)
       }),
-    )
+    ])
   } catch (err) {
     await release()
     throw err
+  } finally {
+    clearTimeout(timer)
   }
   return { client, left, release }
+}
+
+/**
+ * Wait for a T3 write already sent, for what is left of the call's budget.
+ * One still running then is left to finish, like a CLI write: the result is
+ * `late`, the connection is released once the write ends, and `onLate` gets
+ * the real outcome, with T3's reply if it worked. The caller must not release
+ * a late connection itself.
+ */
+async function withinBudget<T>(
+  write: Promise<T>,
+  t3: T3Mcp,
+  onLate: (outcome: LateOutcome, value?: T) => void,
+): Promise<{ late: true } | { late: false; value: T }> {
+  const startedAt = Date.now()
+  let timer: NodeJS.Timeout | undefined
+  const budget = new Promise<{ late: true }>(resolve => (timer = setTimeout(() => resolve({ late: true }), t3.left())))
+  const first = await Promise.race([write.then(value => ({ late: false as const, value })), budget]).finally(() => clearTimeout(timer))
+  if (first.late) {
+    const finish = async (outcome: LateOutcome, value?: T) => {
+      await t3.release()
+      try {
+        onLate(outcome, value)
+      } catch {
+        // Reporting a late outcome must never throw into the event loop.
+      }
+    }
+    void write.then(
+      value => finish({ ok: true, stdout: '', ms: Date.now() - startedAt }, value),
+      (err: unknown) => finish({ ok: false, error: err instanceof Error ? err.message : String(err), ms: Date.now() - startedAt }),
+    )
+  }
+  return first
 }
 
 /** A thread's live state from T3, or undefined when T3 reports no thread record. */
@@ -705,7 +770,6 @@ export async function settleThread(
   options: { timeoutMs: number; onLate: (outcome: LateOutcome) => void; onRevokeError: (error: string) => void },
 ): Promise<SettleResult> {
   const t3 = await openT3Mcp('settle', options)
-  const { client, left, release } = t3
   let detached = false
   let result: SettleResult | undefined
   try {
@@ -719,34 +783,13 @@ export async function settleThread(
     } else if (hasRun(thread)) {
       result = { outcome: 'busy', title, status: thread.status }
     } else {
-      const startedAt = Date.now()
-      const settling = callT3(client, 't3_thread_organize', { threadId, action: 'archive' }, DETACHED_LIMIT_MS)
-      let timer: NodeJS.Timeout | undefined
-      const late = new Promise<'late'>(resolve => (timer = setTimeout(() => resolve('late'), left())))
-      const first = await Promise.race([settling.then(() => 'done' as const), late]).finally(() => clearTimeout(timer))
-      if (first === 'late') {
-        detached = true
-        void settling
-          .then(
-            () => ({ ok: true, stdout: '', ms: Date.now() - startedAt }) as LateOutcome,
-            (err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err), ms: Date.now() - startedAt }) as LateOutcome,
-          )
-          .then(async outcome => {
-            await release()
-            try {
-              options.onLate(outcome)
-            } catch {
-              // Reporting a late outcome must never throw into the event loop.
-            }
-          })
-        result = { outcome: 'pending', title }
-      } else {
-        result = { outcome: 'settled', title }
-      }
+      const settling = callT3(t3.client, 't3_thread_organize', { threadId, action: 'archive' }, DETACHED_LIMIT_MS)
+      detached = (await withinBudget(settling, t3, outcome => options.onLate(outcome))).late
+      result = { outcome: detached ? 'pending' : 'settled', title }
     }
   } finally {
     if (!detached) {
-      const revokeError = await release()
+      const revokeError = await t3.release()
       if (revokeError && result) result = { ...result, revokeError }
     }
   }
@@ -810,6 +853,112 @@ export async function stopThread(
   } finally {
     const revokeError = await t3.release()
     if (revokeError && result) result = { ...result, revokeError }
+  }
+  return result!
+}
+
+export type SteerOutcome = 'idle' | 'waiting' | 'no_turn' | 'sent' | 'unconfirmed'
+
+export interface SteerResult {
+  outcome: SteerOutcome
+  /** The title T3 gave, when it was read. */
+  title?: string
+  /** The thread's live status, when there was no turn to steer. */
+  status?: string
+  /** For `sent`: how T3 said it took the message, or undefined when it did not say. */
+  delivery?: string
+  /** T3's reason for refusing (`no_turn`), or why the send is `unconfirmed`. */
+  reason?: string
+  /** Set when the credential could not be revoked. */
+  revokeError?: string
+}
+
+/**
+ * The refusals T3 makes before it takes a message. `orchestration_error` is
+ * left out on purpose: T3 can raise it after taking the message, while reading
+ * the result back. For a code not listed here, it is not known whether T3 took
+ * the message, so it counts as unconfirmed too.
+ */
+const REFUSED_UNSENT = new Set([
+  'capability_denied',
+  'interaction_mode_escalation_denied',
+  'invalid_request',
+  'parent_not_active',
+  'provider_unavailable',
+  'runtime_mode_escalation_denied',
+  'target_required',
+  'thread_credential_required',
+  'thread_not_found',
+  'thread_not_sendable',
+])
+
+const NOT_SENT = 'The message was not sent.'
+
+/**
+ * Put a message into a thread's running turn, through T3's `t3_thread_send`
+ * with mode "steer". It is sent only when T3's live state shows a running
+ * turn and no question waiting, so a steer is never taken as an answer. T3
+ * takes no expected run id: the message reaches whichever turn is running when
+ * it arrives. If none is, T3 refuses and sends nothing (`no_turn`).
+ *
+ * Once the send is on its way, only T3's own refusal proves it was not sent.
+ * A lost reply, an ambiguous error, or no reply after `timeoutMs` is
+ * `unconfirmed`. A slow send is left to finish, and `onLate` gets the real
+ * outcome. Every error thrown here means the message was not sent, and says so.
+ */
+export async function steerThread(
+  threadId: string,
+  message: string,
+  options: {
+    timeoutMs: number
+    onLate: (outcome: LateOutcome, delivery?: string) => void
+    onRevokeError: (error: string) => void
+  },
+): Promise<SteerResult> {
+  let t3: T3Mcp | undefined
+  let detached = false
+  let result: SteerResult | undefined
+  try {
+    t3 = await openT3Mcp('steer', options)
+    const thread = await readLive(t3, threadId)
+    if (!thread) throw new Error("T3 did not report the thread's state.")
+    const title = titleOf(thread)
+    const { status } = thread
+    if (thread.archived) {
+      result = { outcome: 'idle', title }
+    } else if ((thread.pendingRequestCount ?? 0) > 0) {
+      result = { outcome: 'waiting', title }
+    } else if (status !== 'running') {
+      // `waiting` here is background work, not a question.
+      result = hasRun(thread) || status === 'waiting' ? { outcome: 'no_turn', title, status } : { outcome: 'idle', title }
+    } else {
+      const deliveryOf = (reply: Record<string, unknown>) => (typeof reply.delivery === 'string' ? reply.delivery : undefined)
+      try {
+        const sent = await withinBudget(
+          callT3(t3.client, 't3_thread_send', { threadId, message, mode: 'steer' }, DETACHED_LIMIT_MS),
+          t3,
+          (outcome, reply) => options.onLate(outcome, reply && deliveryOf(reply)),
+        )
+        detached = sent.late
+        result = sent.late
+          ? { outcome: 'unconfirmed', title, reason: 'T3 did not answer in time' }
+          : { outcome: 'sent', title, delivery: deliveryOf(sent.value) }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
+        const code = err instanceof T3Refusal ? err.code : undefined
+        if (code === 'thread_not_sendable') result = { outcome: 'no_turn', title, reason }
+        else if (code && REFUSED_UNSENT.has(code)) throw err
+        else result = { outcome: 'unconfirmed', title, reason }
+      }
+    }
+  } catch (err) {
+    const why = (err instanceof Error ? err.message : String(err)).trim()
+    throw new Error(`${why}${/[.!?]$/.test(why) ? '' : '.'} ${NOT_SENT}`)
+  } finally {
+    if (t3 && !detached) {
+      const revokeError = await t3.release()
+      if (revokeError && result) result = { ...result, revokeError }
+    }
   }
   return result!
 }
