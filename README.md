@@ -213,6 +213,7 @@ HTTP mode binds `127.0.0.1:8787/mcp` by default and refuses to start without
 | `t3_thread_send` | Sends a message to a T3 Code thread, named by its title |
 | `t3_thread_show` | A T3 Code thread's status and latest reply |
 | `t3_thread_settle` | Settles a T3 Code thread once its job is done, so it leaves the list (refuses a busy one) |
+| `t3_thread_stop` | Stops a T3 Code thread's running turn, named by its title (leaves an idle one alone) |
 | `read_file` | Reads one text file under the files root (`C:\git` by default), with line numbers |
 | `list_files` | Lists a folder under the files root, optionally recursive and filtered by a glob |
 | `search_files` | Searches text files under the files root for a regex or plain text, as `path:line:text` |
@@ -422,6 +423,13 @@ projects match by title or folder name, threads by title, and ids work too.
   after `t3_thread_show` shows the thread's job is done. It refuses a thread that is working,
   queued or waiting on an answer, and changes nothing then: first from the database, then from
   T3's live state, read just before settling.
+- `t3_thread_stop` stops a thread's running turn through T3's `t3_thread_interrupt`. The assistant
+  is told to use it only when the user asks to stop a thread. A thread whose last run has ended
+  (from the database) or that T3 shows idle or settled is left alone: `state=idle`, nothing to
+  stop. A thread that is working, queued, starting or waiting on an answer is interrupted (for a
+  waiting one, the waiting turn is what stops, and the spoken line says it was waiting). T3's
+  state is then read again for up to five seconds: `state=stopped` only once T3 shows no run
+  going, otherwise `state=stopping` (the stop was sent but not yet confirmed).
 
 Reads (names, lists, show) come from T3's state database, opened read-only, and answer in well
 under a second. Writes (start, send) go through the T3 CLI, which talks to the running T3 server.
@@ -429,7 +437,7 @@ The CLI was measured at 13 to 32 seconds per call under load, so a write that is
 at the call's ceiling is left to finish rather than cut off: the call returns `state=pending`,
 and the outcome is logged as `t3_thread_start.late` or `t3_thread_send.late`. The message always
 travels on the CLI's stdin, never on a command line. `CLAUDE_REMOTE_MCP_READONLY=1` refuses start,
-send and settle.
+send, settle and stop.
 
 Settling has no T3 CLI command, so it goes through T3's own MCP endpoint (`/mcp` on the running
 server, the endpoint the CLI itself uses for `thread send`) and calls T3's `t3_thread_organize`
@@ -443,6 +451,9 @@ ends with a state (settled, already settled, busy or waiting), but not when the 
 pending or the call failed with an error. A settle still running at the ceiling returns
 `state=pending` and is logged as `t3_thread_settle.late`. These OAuth payloads are T3 internals
 (checked against T3 0.1.15), so check settling after a T3 upgrade.
+
+Stopping uses the same path and the same one-time credential, revoked when the stop finishes. A
+revoke that fails twice is logged as `t3_thread_stop.revoke_failed` and named in the result.
 
 | Variable | Default |
 |---|---|

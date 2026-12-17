@@ -23,8 +23,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
  * so list would include settled or child threads and show would say there is
  * no reply yet, with no error. Check those keys after a T3 upgrade.
  *
- * Settling a thread has no CLI command. It goes through T3's own MCP endpoint,
- * the way the CLI itself sends messages: see `settleThread`.
+ * Settling and stopping a thread have no CLI command. They go through T3's own MCP endpoint,
+ * the way the CLI itself sends messages: see `openT3Mcp`, `settleThread` and `stopThread`.
  *
  *   T3_CLI        the CLI to run (default ~/.t3/bin/t3.cmd on Windows)
  *   T3CODE_HOME   T3's data directory (default ~/.t3)
@@ -55,7 +55,7 @@ export function t3Origin(): string {
     origin = undefined
   }
   if (typeof origin !== 'string' || !/^https?:\/\//.test(origin)) {
-    throw new Error('T3 Code does not seem to be running (it has not written its server address), so nothing was settled.')
+    throw new Error('T3 Code does not seem to be running (it has not written its server address), so nothing was changed.')
   }
   return origin.replace(/\/+$/, '')
 }
@@ -467,14 +467,15 @@ export async function resolveThread(ref: string, projectId?: string): Promise<Re
 }
 
 // ---------------------------------------------------------------------------
-// Settling, through T3's MCP endpoint.
+// Settling and stopping, through T3's MCP endpoint.
 //
-// The CLI (v0.1.15) has no command for it. T3's own MCP tool
-// `t3_thread_organize` does it (action "archive"), on the running server's
+// The CLI (v0.1.15) has no command for either. T3's own MCP tools do them:
+// `t3_thread_organize` (action "archive") settles and `t3_thread_interrupt`
+// stops a running turn, on the running server's
 // `/mcp`, which the CLI itself uses for `thread send`. That endpoint takes only
 // MCP client credentials. One minted with `auth session issue --subject
 // mcp-client` is capped at approval-required, and T3 refuses it on a
-// full-access thread (runtime_mode_escalation_denied). So each settle gets a
+// full-access thread (runtime_mode_escalation_denied). So each call gets a
 // full-access credential through T3's OAuth flow for MCP clients, approved by
 // a two-minute owner session from the CLI, and revokes it afterwards. T3 gives
 // that credential 30 days, so the revoke is what keeps it from outliving the
@@ -555,7 +556,7 @@ async function mcpCredential(origin: string, approver: string, left: () => numbe
       undefined,
       left(),
     )
-    if (typeof registered.client_id !== 'string') throw new Error('T3 did not register the settle client.')
+    if (typeof registered.client_id !== 'string') throw new Error('T3 did not register this relay as an MCP client.')
     clientId = registered.client_id
   }
   const verifier = randomBytes(32).toString('base64url')
@@ -583,7 +584,7 @@ async function mcpCredential(origin: string, approver: string, left: () => numbe
     left(),
   )
   const code = typeof decision.redirectTo === 'string' ? new URL(decision.redirectTo).searchParams.get('code') : null
-  if (!code) throw new Error('T3 did not approve the settle sign-in.')
+  if (!code) throw new Error('T3 did not approve the one-time sign-in.')
   const token = await post(
     `${origin}/oauth/mcp/token`,
     {
@@ -599,7 +600,7 @@ async function mcpCredential(origin: string, approver: string, left: () => numbe
     undefined,
     left(),
   )
-  if (typeof token.access_token !== 'string' || !token.access_token) throw new Error('T3 issued no settle credential.')
+  if (typeof token.access_token !== 'string' || !token.access_token) throw new Error('T3 issued no one-time credential.')
   return token.access_token
 }
 
@@ -617,29 +618,33 @@ async function callT3(client: Client, name: string, args: Record<string, unknown
   }
 }
 
+interface T3Mcp {
+  client: Client
+  /** What is left of the call's budget, never less than 1 s. */
+  left: () => number
+  /** Close the connection and revoke the credential; the revoke error when it failed twice. */
+  release: () => Promise<string | undefined>
+}
+
 /**
- * Settle one thread in T3, unless T3 says it is working or waiting on the
- * user. Its live state is read on the same connection just before settling:
- * T3 has no conditional form of the organize call, so that gap is the only window.
- *
- * After `timeoutMs` a settle already sent is left to finish, like a CLI
- * write: the result is `pending` and `onLate` gets the real outcome. The
- * credential is revoked once the settle finishes; a revoke that fails twice
- * goes to `onRevokeError` and into the result.
+ * A connection to T3's MCP endpoint with a one-time full-access credential:
+ * a two-minute owner session from the CLI approves it. The caller must call
+ * `release` once done, which revokes the credential; a revoke that fails
+ * twice goes to `onRevokeError`.
  */
-export async function settleThread(
-  threadId: string,
-  options: { timeoutMs: number; onLate: (outcome: LateOutcome) => void; onRevokeError: (error: string) => void },
-): Promise<SettleResult> {
+async function openT3Mcp(
+  purpose: string,
+  options: { timeoutMs: number; onRevokeError: (error: string) => void },
+): Promise<T3Mcp> {
   const deadline = Date.now() + options.timeoutMs
   const left = () => Math.max(1_000, deadline - Date.now())
   const origin = t3Origin()
   const { stdout } = await runCli(
-    ['auth', 'session', 'issue', '--ttl', '2m', '--label', 'talk-to-claude-code settle', '--json'],
+    ['auth', 'session', 'issue', '--ttl', '2m', '--label', `talk-to-claude-code ${purpose}`, '--json'],
     { timeoutMs: options.timeoutMs },
   )
   const approver = (parseJson(stdout) as { token?: unknown }).token
-  if (typeof approver !== 'string' || !approver) throw new Error('T3 issued no session, so nothing was settled.')
+  if (typeof approver !== 'string' || !approver) throw new Error(`T3 issued no session, so nothing was ${purpose === 'stop' ? 'stopped' : 'settled'}.`)
   const credential = await mcpCredential(origin, approver, left)
 
   const client = new Client({ name: 'talk-to-claude-code', version: '1.0.0' })
@@ -657,30 +662,61 @@ export async function settleThread(
     try {
       options.onRevokeError(error!)
     } catch {
-      // Reporting must never throw over the settle's own outcome.
+      // Reporting must never throw over the call's own outcome.
     }
     return error
   }
-
-  let detached = false
-  let result: SettleResult | undefined
   try {
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
         requestInit: { headers: { authorization: `Bearer ${credential}` } },
       }),
     )
-    const read = await callT3(client, 't3_thread_read', { threadId, limit: 1 }, left())
-    if (!read.thread || typeof read.thread !== 'object') {
-      throw new Error("T3 did not report the thread's state, so nothing was settled.")
-    }
-    const thread = read.thread as LiveThread
-    const title = typeof thread.title === 'string' && thread.title ? thread.title : undefined
+  } catch (err) {
+    await release()
+    throw err
+  }
+  return { client, left, release }
+}
+
+/** A thread's live state from T3, or undefined when T3 reports no thread record. */
+async function readLive(t3: T3Mcp, threadId: string): Promise<LiveThread | undefined> {
+  const read = await callT3(t3.client, 't3_thread_read', { threadId, limit: 1 }, t3.left())
+  return read.thread && typeof read.thread === 'object' ? (read.thread as LiveThread) : undefined
+}
+
+const titleOf = (thread: LiveThread) => (typeof thread.title === 'string' && thread.title ? thread.title : undefined)
+
+/** T3 shows a run going: an active run, or a busy or starting status. */
+const hasRun = (thread: LiveThread) => Boolean(thread.activeRunId) || isBusy(thread.status) || thread.status === 'starting'
+
+/**
+ * Settle one thread in T3, unless T3 says it is working or waiting on the
+ * user. Its live state is read on the same connection just before settling:
+ * T3 has no conditional form of the organize call, so that gap is the only window.
+ *
+ * After `timeoutMs` a settle already sent is left to finish, like a CLI
+ * write: the result is `pending` and `onLate` gets the real outcome. The
+ * credential is revoked once the settle finishes; a revoke that fails twice
+ * goes to `onRevokeError` and into the result.
+ */
+export async function settleThread(
+  threadId: string,
+  options: { timeoutMs: number; onLate: (outcome: LateOutcome) => void; onRevokeError: (error: string) => void },
+): Promise<SettleResult> {
+  const t3 = await openT3Mcp('settle', options)
+  const { client, left, release } = t3
+  let detached = false
+  let result: SettleResult | undefined
+  try {
+    const thread = await readLive(t3, threadId)
+    if (!thread) throw new Error("T3 did not report the thread's state, so nothing was settled.")
+    const title = titleOf(thread)
     if (thread.archived) {
       result = { outcome: 'already', title }
     } else if ((thread.pendingRequestCount ?? 0) > 0) {
       result = { outcome: 'waiting', title }
-    } else if (thread.activeRunId || isBusy(thread.status) || thread.status === 'starting') {
+    } else if (hasRun(thread)) {
       result = { outcome: 'busy', title, status: thread.status }
     } else {
       const startedAt = Date.now()
@@ -713,6 +749,67 @@ export async function settleThread(
       const revokeError = await release()
       if (revokeError && result) result = { ...result, revokeError }
     }
+  }
+  return result!
+}
+
+export type StopOutcome = 'idle' | 'stopped' | 'stopping'
+
+export interface StopResult {
+  outcome: StopOutcome
+  /** The title T3 gave, when it was read. */
+  title?: string
+  /** It was waiting on an answer from the user when it was stopped. */
+  wasWaiting?: boolean
+  /** Set when the credential could not be revoked. */
+  revokeError?: string
+}
+
+/** How long a stop waits for T3 to show the run has ended. */
+const STOP_CONFIRM_MS = 5_000
+
+/**
+ * Interrupt a thread's running turn in T3, through T3's own
+ * `t3_thread_interrupt`. A thread T3 shows idle or settled is left alone
+ * (`idle`). After the interrupt its state is read again until no run is
+ * going (`stopped`) or the confirm window ends (`stopping`); a confirming
+ * read that fails after the interrupt was accepted also gives `stopping`,
+ * since the interrupt was sent. The credential is always revoked.
+ */
+export async function stopThread(
+  threadId: string,
+  options: { timeoutMs: number; onRevokeError: (error: string) => void },
+): Promise<StopResult> {
+  const t3 = await openT3Mcp('stop', options)
+  let result: StopResult | undefined
+  try {
+    const thread = await readLive(t3, threadId)
+    if (!thread) throw new Error("T3 did not report the thread's state, so nothing was stopped.")
+    const title = titleOf(thread)
+    const wasWaiting = (thread.pendingRequestCount ?? 0) > 0
+    if (thread.archived || (!hasRun(thread) && !wasWaiting)) {
+      result = { outcome: 'idle', title }
+    } else {
+      await callT3(t3.client, 't3_thread_interrupt', { threadId, reason: 'Stopped by voice through talk-to-claude-code.' }, t3.left())
+      const until = Date.now() + Math.min(STOP_CONFIRM_MS, t3.left())
+      let stopped = false
+      while (!stopped) {
+        let after: LiveThread | undefined
+        try {
+          after = await readLive(t3, threadId)
+        } catch {
+          after = undefined
+        }
+        if (!after) break
+        stopped = !hasRun(after) && (after.pendingRequestCount ?? 0) === 0
+        if (stopped || Date.now() + 500 > until) break
+        await new Promise(resolve => setTimeout(resolve, 500))
+      }
+      result = { outcome: stopped ? 'stopped' : 'stopping', title, wasWaiting }
+    }
+  } finally {
+    const revokeError = await t3.release()
+    if (revokeError && result) result = { ...result, revokeError }
   }
   return result!
 }

@@ -17,6 +17,7 @@ import {
 import { brief, logCall } from './log.js'
 import {
   settleThread,
+  stopThread,
   checkId,
   isBusy,
   listThreads,
@@ -717,7 +718,9 @@ export function createServer(): McpServer {
         'thread, and t3_thread_show is how you check on one: its status and its latest reply. ' +
         't3_thread_settle settles a thread once its job is done, so it leaves the list: use it only after ' +
         't3_thread_show shows the thread is done and its job is really complete; it leaves a thread that ' +
-        'is working or waiting on an answer as it is. Refer to projects and threads by name. A start in a new worktree needs the user\'s spoken yes: the first ' +
+        'is working or waiting on an answer as it is. ' +
+        "t3_thread_stop stops a thread's running turn: use it only when the user asks to stop a thread. " +
+        'Refer to projects and threads by name. A start in a new worktree needs the user\'s spoken yes: the first ' +
         'call only asks, and you call again with its code once they say yes.\n\n' +
         'What a thread is doing, and whether it is waiting, always comes from t3_thread_list and t3_thread_show, ' +
         'never from files. The tracking/status folder holds only briefs for threads waiting on Clinton: list it ' +
@@ -1259,7 +1262,7 @@ const logLate = (tool: string, detail: Record<string, unknown>) => (outcome: Lat
 
 function assertT3Writable(): void {
   if (isReadOnly()) {
-    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). No T3 thread can be started, messaged or settled.')
+    throw new Error('This server is running read-only (CLAUDE_REMOTE_MCP_READONLY=1). No T3 thread can be started, messaged, stopped or settled.')
   }
 }
 
@@ -1292,6 +1295,9 @@ async function loggedCall(
     return failure(err)
   }
 }
+
+/** Run statuses that mean the last run has ended. */
+const FINISHED = new Set(['completed', 'failed', 'interrupted', 'cancelled'])
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
@@ -1666,6 +1672,81 @@ function registerT3Tools(server: McpServer): void {
                 `SPEAK: Settled ${name}.\n\n` +
                 `It no longer appears in t3_thread_list.${revokeNote}`,
               state: 'settled',
+              extra,
+            }
+        }
+      })
+    },
+  )
+
+  server.registerTool(
+    't3_thread_stop',
+    {
+      title: 'Stop a T3 Code thread',
+      description:
+        "Stop a T3 Code thread's running turn, named by its title. Use it only when the user asks to stop " +
+        'a thread. A thread that is not working is left as it is. A thread waiting on an answer is stopped ' +
+        "too. Whether it really stopped is read back from T3's own state.",
+      inputSchema: {
+        thread: z.string().min(1).describe('Thread title (or id).'),
+        project: z.string().optional().describe('Project name, to narrow the thread lookup.'),
+      },
+    },
+    async ({ thread, project }) => {
+      describeClientOnce(server)
+      return loggedCall('t3_thread_stop', { thread, project }, async startedAt => {
+        assertT3Writable()
+        const projectId = project ? (await resolveProject(project)).id : undefined
+        const target = await resolveThread(thread, projectId)
+        const idle = (name: string, extra: Record<string, unknown>, note = '') => ({
+          text:
+            `[t3 state=idle thread=${target.id}]\n` +
+            `SPEAK: ${name} is not working right now, so there is nothing to stop.\n\n` +
+            `Nothing was changed.${note}`,
+          state: 'idle',
+          extra: { thread: target.id, ...extra },
+        })
+        // The database answers in milliseconds: a thread whose last run has
+        // ended and that waits on nothing needs no CLI call or T3 sign-in.
+        // Anything else, including a status it does not know, is read live.
+        if (target.known && target.known.pendingRequests === 0 && FINISHED.has(target.known.status ?? '')) {
+          return idle(target.title, { status: target.known.status, source: 'db' })
+        }
+        const result = await stopThread(target.id, {
+          timeoutMs: cliBudget(startedAt),
+          onRevokeError: error => logCall('t3_thread_stop.revoke_failed', { thread: target.id, error: brief(error, 300) }),
+        })
+        const name = target.known ? target.title : (result.title ?? target.title)
+        const revokeNote = result.revokeError
+          ? `\n\nNote: the one-time T3 sign-in used for this could not be revoked (${brief(result.revokeError, 200)}). ` +
+            'It is logged as t3_thread_stop.revoke_failed.'
+          : ''
+        const extra = {
+          thread: target.id,
+          source: 't3',
+          ...(result.wasWaiting ? { wasWaiting: true } : {}),
+          ...(result.revokeError ? { revokeFailed: true } : {}),
+        }
+        switch (result.outcome) {
+          case 'idle':
+            return idle(name, extra, revokeNote)
+          case 'stopping':
+            return {
+              text:
+                `[t3 state=stopping thread=${target.id}]\n` +
+                `SPEAK: I asked ${name} to stop; it is still winding down.\n\n` +
+                'T3 took the stop, but did not yet show the run as ended. Do not stop it again: check with ' +
+                `t3_thread_show thread="${target.id}" in a moment.${revokeNote}`,
+              state: 'stopping',
+              extra,
+            }
+          case 'stopped':
+            return {
+              text:
+                `[t3 state=stopped thread=${target.id}]\n` +
+                `SPEAK: Stopped ${name}${result.wasWaiting ? '; it was waiting on an answer from you' : ''}.\n\n` +
+                `T3 shows no run going.${revokeNote}`,
+              state: 'stopped',
               extra,
             }
         }
