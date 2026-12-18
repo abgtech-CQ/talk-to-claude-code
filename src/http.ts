@@ -1,6 +1,7 @@
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
+import { logCall } from './log.js'
 import { createServer } from './server.js'
 import { voiceAsk, voiceReply } from './voice.js'
 
@@ -121,9 +122,55 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
     return query !== null && tokenMatches(options.token, query)
   }
 
+  /**
+   * One line per HTTP request: method, route, status and duration. The route is
+   * a fixed template (`/mcp/:secret`, `/voice/ask`, `/:unknown`), never the raw
+   * path, so no secret in any spelling and no caller-chosen text reaches the
+   * log. The line holds no body, header or address.
+   */
+  const route = (pathname: string): string => {
+    if (pathname === '') return '/:unparsed'
+    if (pathname === '/healthz') return '/healthz'
+    if (pathname === '/voice/ask' || pathname.startsWith('/voice/ask/')) return '/voice/ask'
+    if (pathname === '/voice/reply' || pathname.startsWith('/voice/reply/')) return '/voice/reply'
+    if (pathname.startsWith('/voice/')) return '/voice/:unknown'
+    if (pathname === options.path) return options.path
+    if (pathname.startsWith(`${options.path}/`)) return `${options.path}/:secret`
+    return '/:unknown'
+  }
+
   const server = http.createServer(async (req, res) => {
+    const startedAt = Date.now()
+    let pathname = '' // stays empty when the URL does not parse
+    let recorded = false
+    // The MCP session this request belongs to, once this server has validated or issued it.
+    let mcpSession: string | undefined
+    // Once per request: on finish, or on close when the client went away first (an SSE stream).
+    const record = (aborted: boolean) => {
+      if (recorded) return
+      recorded = true
+      logCall('http', {
+        method: req.method,
+        route: route(pathname),
+        status: res.statusCode,
+        ms: Date.now() - startedAt,
+        ...(aborted ? { aborted: true } : {}),
+        // Only for a session this server issued: the header is caller-chosen text otherwise.
+        ...(mcpSession ? { mcpSession: mcpSession.slice(0, 8) } : {}),
+      })
+    }
+    res.once('finish', () => record(false))
+    res.once('close', () => record(!res.writableFinished))
+
+    let url: URL
     try {
-      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
+      url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
+    } catch {
+      send(res, 400, { error: 'bad request' })
+      return
+    }
+    pathname = url.pathname
+    try {
 
       if (req.method === 'OPTIONS') {
         res.writeHead(204, {
@@ -167,6 +214,7 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
       const existing = typeof sessionId === 'string' ? transports.get(sessionId) : undefined
 
       if (existing) {
+        mcpSession = sessionId as string
         await existing.handleRequest(req, res, req.method === 'POST' ? await readBody(req) : undefined)
         return
       }
@@ -193,6 +241,7 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: id => {
+          mcpSession = id
           transports.set(id, transport)
         },
         onsessionclosed: id => {

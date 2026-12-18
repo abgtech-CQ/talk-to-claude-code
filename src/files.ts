@@ -408,8 +408,11 @@ async function searchInWorker(args: SearchArgs): Promise<ToolOutput> {
   try {
     re = new RegExp(args.literal ? escapeRegExp(args.pattern) : args.pattern, args.ignore_case ? 'i' : '')
   } catch (err) {
+    // Node's message repeats the pattern ("Invalid regular expression: /(/: Unterminated group"):
+    // keep only the reason after the last colon, so the pattern never reaches the call log.
+    const reason = (err instanceof Error ? err.message : String(err)).split(': ').pop()
     throw new Error(
-      `That pattern is not a valid regular expression (${err instanceof Error ? err.message : String(err)}). ` +
+      `That pattern is not a valid regular expression (${reason}). ` +
         'Set literal to search for it as plain text.',
     )
   }

@@ -580,9 +580,20 @@ with everything under it. `tracking/status/` and every other file are not affect
   relative to the tracking folder or to the files root, absolute, either slash, any case,
   `..` detours, trailing dots and spaces, and 8.3 short names on Windows.
 - A refused call is still logged in `calls.log`: the call line, then a `.error` line with
-  `"retired": true`.
+  `"retired": true` and `"errorType": "RetiredError"`.
 
 The list is fixed in `src/retired.ts`.
+
+## Logging
+
+`calls.log` (or `CLAUDE_REMOTE_MCP_LOG`) gets one line per HTTP request and one per tool call,
+result and error. Request lines hold the method, a fixed route template (`/healthz`,
+`/mcp/:secret`, `/voice/ask`, `/:unknown`, ...), the status, the duration, an `aborted` flag
+for a dropped stream, and the first 8 characters of the MCP session id. Every line passes
+through one scrubber in `src/log.ts`: numbers and booleans stay, short status codes stay,
+thread and session ids stay only when the whole value is an opaque id (a UUID or hex id, optionally prefixed `mcp:` or `mcp:launch:`) and cursors only as bare timestamps, and any other text (messages, titles, names,
+paths, patterns, client details, error messages) is reduced to its length. Errors carry an
+`errorType` instead of their message.
 
 ## Permissions
 

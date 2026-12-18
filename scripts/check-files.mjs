@@ -219,6 +219,8 @@ try {
   check(/^\.git\/HEAD:1:needle in git$/m.test(ignored.text) && /^node_modules\/m\/index\.js:1:/m.test(ignored.text), 'include_ignored searches .git and node_modules', ignored.text)
   const badRegex = await call('search_files', { pattern: 'foo(' })
   check(badRegex.isError && /regular expression/i.test(badRegex.text), 'an invalid regex is a plain error', badRegex.text)
+  const markedRegex = await call('search_files', { pattern: 'PATTERNMARK(' })
+  check(markedRegex.isError && !/PATTERNMARK/.test(markedRegex.text), 'an invalid regex error does not repeat the pattern', markedRegex.text)
   const literal = await call('search_files', { pattern: 'foo(', literal: true })
   check(!literal.isError && /^src\/x\.ts:3:foo\(a\.b\)$/m.test(literal.text), 'literal search takes the pattern as text', literal.text)
   const oneFile = await call('search_files', { pattern: 'hit', path: 'hits.txt' })
@@ -255,6 +257,7 @@ try {
   await new Promise(resolve => setTimeout(resolve, 300))
   const log = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
   const logged = new Set(log.map(e => e.tool))
+  check(!readFileSync(logFile, 'utf8').includes('PATTERNMARK'), 'the log never holds a search pattern')
   check(['read_file', 'read_file.result', 'read_file.error', 'list_files.result', 'search_files.result', 'search_files.error'].every(t => logged.has(t)), 'calls, results and errors are logged', [...logged].join(', '))
   // When the configured root is itself a junction, an absolute path under its
   // configured name still reads, and the link target stays the only root.

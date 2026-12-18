@@ -637,8 +637,9 @@ ${JSON.stringify(lastCli())}`)
   check(/state=steered/.test(steerRevoke.text) && /could not be revoked/.test(steerRevoke.text) && (await steerLogged('t3_thread_steer.revoke_failed')).length === 1,
     'a failed steer revoke is named in the result and logged', steerRevoke.text)
   await steerCall('mcp:steer1', 'y'.repeat(5000))
-  const [longSteer] = await steerLogged('t3_thread_steer', e => e.message.startsWith('yyy'))
-  check(longSteer?.message.length <= 200, 'the logged message is shortened', JSON.stringify(longSteer))
+  const [longSteer] = await steerLogged('t3_thread_steer', e => e.messageChars === 5000)
+  check(longSteer !== undefined && longSteer.message === undefined && !JSON.stringify(longSteer).includes('yyy'),
+    'the log keeps the message length, never its words', JSON.stringify(longSteer))
   // Reset the credential tally the settle checks count from.
   t3.issued.length = 0
   t3.revoked.length = 0
