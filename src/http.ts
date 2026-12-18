@@ -143,11 +143,12 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
     const startedAt = Date.now()
     let pathname = '' // stays empty when the URL does not parse
     let recorded = false
+    // The MCP session this request belongs to, once this server has validated or issued it.
+    let mcpSession: string | undefined
     // Once per request: on finish, or on close when the client went away first (an SSE stream).
     const record = (aborted: boolean) => {
       if (recorded) return
       recorded = true
-      const sessionId = req.headers['mcp-session-id']
       logCall('http', {
         method: req.method,
         route: route(pathname),
@@ -155,7 +156,7 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
         ms: Date.now() - startedAt,
         ...(aborted ? { aborted: true } : {}),
         // Only for a session this server issued: the header is caller-chosen text otherwise.
-        ...(typeof sessionId === 'string' && transports.has(sessionId) ? { mcpSession: sessionId.slice(0, 8) } : {}),
+        ...(mcpSession ? { mcpSession: mcpSession.slice(0, 8) } : {}),
       })
     }
     res.once('finish', () => record(false))
@@ -213,6 +214,7 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
       const existing = typeof sessionId === 'string' ? transports.get(sessionId) : undefined
 
       if (existing) {
+        mcpSession = sessionId as string
         await existing.handleRequest(req, res, req.method === 'POST' ? await readBody(req) : undefined)
         return
       }
@@ -239,6 +241,7 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: id => {
+          mcpSession = id
           transports.set(id, transport)
         },
         onsessionclosed: id => {

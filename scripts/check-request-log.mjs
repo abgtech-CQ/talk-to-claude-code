@@ -45,6 +45,7 @@ await initRes.text()
 await settle()
 const initLine = httpLines().at(-1)
 check(initRes.status === 200 && initLine.route === '/mcp/:secret' && initLine.status === 200, 'an initialize logs the template route', JSON.stringify(initLine))
+check(initLine.mcpSession === sessionId.slice(0, 8), 'an initialize logs the session prefix it issued', JSON.stringify(initLine))
 
 // Secrets in other spellings, rejected or not, and caller-chosen text.
 const encoded = TOKEN.replace('5', '%35')
@@ -123,6 +124,12 @@ await callTool('t3_thread_show', { thread: `${MARK} ${UUID}` })
 await callTool('get_reply', { session: UUID, since: `${MARK}-${UUID}` })
 await new Promise(r => setTimeout(r, 300))
 check(!readFileSync(logFile, 'utf8').includes(MARK), 'a selector or cursor wrapped around an id does not reach the log')
+
+const delRes = await fetch(`${base}/mcp/${TOKEN}`, { method: 'DELETE', headers: { 'mcp-session-id': toolSession, 'mcp-protocol-version': '2025-06-18' } })
+await delRes.text()
+await settle()
+const delLine = httpLines().at(-1)
+check(delLine.method === 'DELETE' && delLine.mcpSession === toolSession.slice(0, 8), 'a session DELETE logs the session prefix', JSON.stringify(delLine))
 
 server.close()
 server.closeAllConnections?.()
