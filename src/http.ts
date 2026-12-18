@@ -123,19 +123,44 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
   }
 
   /**
-   * One line per HTTP request: method, route, status and duration. The route
-   * drops the secret wherever it sits (any path segment, or ?token=), and the
-   * line holds no body, header or address, so nothing personal is kept.
+   * One line per HTTP request: method, route, status and duration. The route is
+   * a fixed template (`/mcp/:secret`, `/voice/ask`, `/:unknown`), never the raw
+   * path, so no secret in any spelling and no caller-chosen text reaches the
+   * log. The line holds no body, header or address.
    */
-  const route = (url: URL): string => {
-    const segments = url.pathname
-      .split('/')
-      .map(segment => (options.token && segment && tokenMatches(options.token, segment) ? ':token' : segment))
-    return segments.join('/')
+  const route = (pathname: string): string => {
+    if (pathname === '') return '/:unparsed'
+    if (pathname === '/healthz') return '/healthz'
+    if (pathname === '/voice/ask' || pathname.startsWith('/voice/ask/')) return '/voice/ask'
+    if (pathname === '/voice/reply' || pathname.startsWith('/voice/reply/')) return '/voice/reply'
+    if (pathname.startsWith('/voice/')) return '/voice/:unknown'
+    if (pathname === options.path) return options.path
+    if (pathname.startsWith(`${options.path}/`)) return `${options.path}/:secret`
+    return '/:unknown'
   }
 
   const server = http.createServer(async (req, res) => {
     const startedAt = Date.now()
+    let pathname = '' // stays empty when the URL does not parse
+    let recorded = false
+    // Once per request: on finish, or on close when the client went away first (an SSE stream).
+    const record = (aborted: boolean) => {
+      if (recorded) return
+      recorded = true
+      const sessionId = req.headers['mcp-session-id']
+      logCall('http', {
+        method: req.method,
+        route: route(pathname),
+        status: res.statusCode,
+        ms: Date.now() - startedAt,
+        ...(aborted ? { aborted: true } : {}),
+        // Only for a session this server issued: the header is caller-chosen text otherwise.
+        ...(typeof sessionId === 'string' && transports.has(sessionId) ? { mcpSession: sessionId.slice(0, 8) } : {}),
+      })
+    }
+    res.once('finish', () => record(false))
+    res.once('close', () => record(!res.writableFinished))
+
     let url: URL
     try {
       url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
@@ -143,15 +168,7 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
       send(res, 400, { error: 'bad request' })
       return
     }
-    res.once('finish', () => {
-      logCall('http', {
-        method: req.method,
-        route: route(url),
-        status: res.statusCode,
-        ms: Date.now() - startedAt,
-        ...(typeof req.headers['mcp-session-id'] === 'string' ? { mcpSession: req.headers['mcp-session-id'].slice(0, 8) } : {}),
-      })
-    })
+    pathname = url.pathname
     try {
 
       if (req.method === 'OPTIONS') {

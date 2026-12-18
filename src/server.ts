@@ -1392,7 +1392,7 @@ function registerT3Tools(server: McpServer): void {
       describeClientOnce(server)
       return loggedCall(
         't3_thread_start',
-        { project, messageChars: size(message), title, worktree, branch, provider, model, confirm: confirm !== undefined },
+        { project, messageChars: size(message), titleChars: size(title), worktree, branch, provider, model, confirm: confirm !== undefined },
         async startedAt => {
           assertT3Writable()
           if (branch && !worktree) throw new Error('A branch name only applies to a worktree start: also say which base to use.')
@@ -1443,7 +1443,7 @@ function registerT3Tools(server: McpServer): void {
           const { stdout, ms, timedOut } = await runCli(args, {
             stdin: message,
             timeoutMs: cliBudget(startedAt),
-            onLate: logLate('t3_thread_start', { project: target.title, title: name }),
+            onLate: logLate('t3_thread_start', { project: target.title }),
           })
           if (timedOut) {
             return {
