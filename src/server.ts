@@ -14,7 +14,7 @@ import {
   type PendingQuestion,
   type Turn,
 } from './transcript.js'
-import { brief, logCall, size } from './log.js'
+import { brief, errorType, logCall, size } from './log.js'
 import {
   settleThread,
   steerThread,
@@ -908,7 +908,7 @@ export function createServer(): McpServer {
         })
 
         if (result.status && result.status !== 'delivered') {
-          logCall('send_message.result', { session: label, status: result.status })
+          logCall('send_message.result', { sessionId: target.sessionId, status: result.status })
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
 
@@ -917,7 +917,7 @@ export function createServer(): McpServer {
         const cursor = anchor ?? sentAt
         const queued = anchor === undefined
         if (queued) addPending(target.sessionId, prompt)
-        logCall('send_message.result', { session: label, cursor, anchored: anchor !== undefined, queued })
+        logCall('send_message.result', { sessionId: target.sessionId, cursor, anchored: anchor !== undefined, queued })
 
         return text(
           `[session=${label} state=${queued ? 'queued' : 'sent'} cursor="${cursor}"]\n` +
@@ -977,7 +977,7 @@ export function createServer(): McpServer {
           // loop that spins until someone gives up.
           const questions = await readPendingQuestions(target.sessionId)
           if (status === 'waiting' || questions.length > 0) {
-            logCall(`${tool}.result`, { session: label, state: 'blocked', waited })
+            logCall(`${tool}.result`, { sessionId: target.sessionId, state: 'blocked', waited })
             return text(
               `[session=${label} state=blocked status=${status} elapsed=${waited}s cursor="${from}"]\n` +
                 `SPEAK: ${label} is stuck on a question and cannot take your message until it is answered ` +
@@ -994,7 +994,7 @@ export function createServer(): McpServer {
           // the poll budget instead of returning at once, or the client
           // hammers this branch several times a second.
           await sleep(withinCeiling(pollBudgetMs, startedAt))
-          logCall(`${tool}.result`, { session: label, state: 'queued', waited })
+          logCall(`${tool}.result`, { sessionId: target.sessionId, state: 'queued', waited })
           return text(
             `[session=${label} state=queued status=${status} elapsed=${waited}s cursor="${from}"]\n` +
               `SPEAK: ${label} is finishing something else first; your request is next in line.\n` +
@@ -1019,7 +1019,7 @@ export function createServer(): McpServer {
       progressReporter(extra, server),
       { returnOnStep: true },
     )
-    logCall(`${tool}.result`, { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
+    logCall(`${tool}.result`, { sessionId: target.sessionId, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
     return text(renderProgress(label, progress) + damaged)
   }
 
@@ -1124,7 +1124,7 @@ export function createServer(): McpServer {
         const label = target.label
 
         if (result.status && result.status !== 'delivered') {
-          logCall('ask.result', { session: label, status: result.status })
+          logCall('ask.result', { sessionId: target.sessionId, status: result.status })
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
 
@@ -1142,7 +1142,7 @@ export function createServer(): McpServer {
         // abandoned halfway.
         const budget = withinCeiling(budgetFor(timeout_seconds, ASK_FLOOR_SECONDS) * 1000, startedAt)
         const progress = await collectSince(target, since, budget, progressReporter(extra as HandlerExtra, server))
-        logCall('ask.result', { session: label, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
+        logCall('ask.result', { sessionId: target.sessionId, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
         return text(renderProgress(label, progress))
       } catch (err) {
         return failure(err)
@@ -1261,7 +1261,7 @@ const logLate = (tool: string, detail: Record<string, unknown>) => (outcome: Lat
     ...detail,
     ok: outcome.ok,
     ms: outcome.ms,
-    ...(outcome.ok ? {} : { error: brief(outcome.error, 300) }),
+    ...(outcome.ok ? {} : { errorType: errorType(outcome.error), error: outcome.error }),
   })
 
 function assertT3Writable(): void {
@@ -1294,7 +1294,7 @@ async function loggedCall(
     logCall(`${tool}.error`, {
       ms: Date.now() - startedAt,
       ...(err instanceof RetiredError ? { retired: true } : {}),
-      error: brief(err instanceof Error ? err.message : err, 300),
+      errorType: errorType(err),
     })
     return failure(err)
   }
@@ -1646,7 +1646,7 @@ function registerT3Tools(server: McpServer): void {
         const result = await settleThread(target.id, {
           timeoutMs: cliBudget(startedAt),
           onLate: logLate('t3_thread_settle', { thread: target.id }),
-          onRevokeError: error => logCall('t3_thread_settle.revoke_failed', { thread: target.id, error: brief(error, 300) }),
+          onRevokeError: error => logCall('t3_thread_settle.revoke_failed', { thread: target.id, errorType: errorType(error) }),
         })
         const name = target.known ? target.title : (result.title ?? target.title)
         const revokeNote = result.revokeError
@@ -1746,7 +1746,7 @@ function registerT3Tools(server: McpServer): void {
           timeoutMs: cliBudget(startedAt),
           onLate: (outcome, delivery) =>
             logLate('t3_thread_steer', { thread: target.id, ...(outcome.ok ? { delivery: delivery ?? 'unknown' } : {}) })(outcome),
-          onRevokeError: error => logCall('t3_thread_steer.revoke_failed', { thread: target.id, error: brief(error, 300) }),
+          onRevokeError: error => logCall('t3_thread_steer.revoke_failed', { thread: target.id, errorType: errorType(error) }),
         })
         const name = target.known ? target.title : (result.title ?? target.title)
         const revokeNote = result.revokeError
@@ -1860,7 +1860,7 @@ function registerT3Tools(server: McpServer): void {
         }
         const result = await stopThread(target.id, {
           timeoutMs: cliBudget(startedAt),
-          onRevokeError: error => logCall('t3_thread_stop.revoke_failed', { thread: target.id, error: brief(error, 300) }),
+          onRevokeError: error => logCall('t3_thread_stop.revoke_failed', { thread: target.id, errorType: errorType(error) }),
         })
         const name = target.known ? target.title : (result.title ?? target.title)
         const revokeNote = result.revokeError

@@ -194,7 +194,7 @@ try {
   await new Promise(resolve => setTimeout(resolve, 200))
   const lines = readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l))
   for (const tool of ['read_file', 'write_file', 'delete_file', 'list_files', 'search_files']) {
-    check(lines.some(l => l.tool === tool) && lines.some(l => l.tool === `${tool}.error` && l.retired === true && /^Retired by Clinton/.test(l.error)), `${tool} refusals are logged with retired: true`)
+    check(lines.some(l => l.tool === tool) && lines.some(l => l.tool === `${tool}.error` && l.retired === true && l.errorType === 'RetiredError' && l.error === undefined), `${tool} refusals are logged with retired: true`)
   }
   check(untouched(), 'the retired files are still unchanged at the end')
 } finally {

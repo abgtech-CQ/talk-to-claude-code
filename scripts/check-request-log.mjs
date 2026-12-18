@@ -82,6 +82,36 @@ const dropped = httpLines().slice(before)
 check(dropped.length === 1 && dropped[0].aborted === true && dropped[0].mcpSession === sessionId.slice(0, 8),
   'a dropped SSE stream logs one aborted line with the session prefix', JSON.stringify(dropped))
 
+// Tool calls: the client's self-description, selectors, session names, paths
+// and error messages are caller-chosen, so none of their text reaches the log.
+const toolInit = await fetch(`${base}/mcp/${TOKEN}`, { method: 'POST', headers: mcpHeaders,
+  body: JSON.stringify({ ...init, params: { ...init.params, clientInfo: { name: MARK, version: `${MARK}-v` }, capabilities: { [MARK]: {} } } }) })
+const toolSession = toolInit.headers.get('mcp-session-id')
+await toolInit.text()
+const sessionHeaders = { ...mcpHeaders, 'mcp-session-id': toolSession, 'mcp-protocol-version': '2025-06-18' }
+await fetch(`${base}/mcp/${TOKEN}`, { method: 'POST', headers: sessionHeaders, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) }).then(r => r.text())
+let callId = 10
+const callTool = (name, args) => fetch(`${base}/mcp/${TOKEN}`, { method: 'POST', headers: sessionHeaders,
+  body: JSON.stringify({ jsonrpc: '2.0', id: callId++, method: 'tools/call', params: { name, arguments: args } }) }).then(r => r.text())
+await callTool('get_reply', { session: MARK, since: MARK })
+await callTool('send_message', { session: MARK, message: MARK })
+await callTool('t3_thread_show', { thread: MARK })
+await callTool('read_file', { path: `${MARK}/notes.txt` })
+await callTool('list_files', { path: MARK, glob: `*${MARK}*` })
+await new Promise(r => setTimeout(r, 500))
+const toolTools = lines().map(l => l.tool)
+check(toolTools.includes('client') && toolTools.includes('get_reply') && toolTools.includes('t3_thread_show') && toolTools.includes('read_file'),
+  'the tool calls and the client description were logged', toolTools.join(' '))
+check(!readFileSync(logFile, 'utf8').includes(MARK), 'no client name, selector, session name, path, glob or error text reaches the log',
+  readFileSync(logFile, 'utf8').split('\n').filter(l => l.includes(MARK)).join('\n'))
+
+// The scrubber itself: codes and opaque ids stay, all other text becomes a length.
+const { scrub } = await import('../dist/log.js')
+const scrubbed = scrub({ state: 'finished', status: 'has spaces in it', thread: 'mcp:e08f451e-f46d-4ac7-a6a3-c862c17a982c',
+  sessionId: 'Budget review', cursor: '2026-12-19T01:02:03.456Z', ms: 5, ok: true, title: 'Budget', list: [1, 2], obj: { a: 1 } })
+check(JSON.stringify(scrubbed) === JSON.stringify({ state: 'finished', statusChars: 16, thread: 'mcp:e08f451e-f46d-4ac7-a6a3-c862c17a982c',
+  sessionIdChars: 13, cursor: '2026-12-19T01:02:03.456Z', ms: 5, ok: true, titleChars: 6, listCount: 2, objFields: 1 }), 'scrub keeps codes and ids, reduces text to lengths', JSON.stringify(scrubbed))
+
 server.close()
 server.closeAllConnections?.()
 rmSync(dir, { recursive: true, force: true })
