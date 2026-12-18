@@ -112,6 +112,18 @@ const scrubbed = scrub({ state: 'finished', status: 'has spaces in it', thread: 
 check(JSON.stringify(scrubbed) === JSON.stringify({ state: 'finished', statusChars: 16, thread: 'mcp:e08f451e-f46d-4ac7-a6a3-c862c17a982c',
   sessionIdChars: 13, cursor: '2026-12-19T01:02:03.456Z', ms: 5, ok: true, titleChars: 6, listCount: 2, objFields: 1 }), 'scrub keeps codes and ids, reduces text to lengths', JSON.stringify(scrubbed))
 
+const UUID = 'e08f451e-f46d-4ac7-a6a3-c862c17a982c'
+const wrapped = scrub({ thread: `Budget review ${UUID}`, since: `note-${UUID}`, sessionId: `Clinton:${UUID}`, cursor: '2026-12-19T01:02:03.456Z extra',
+  kept: undefined })
+check(JSON.stringify(wrapped) === JSON.stringify({ threadChars: 50, sinceChars: 41, sessionIdChars: 44, cursorChars: 30 }),
+  'text around an id or a timestamp is never kept', JSON.stringify(wrapped))
+const ids = scrub({ thread: `mcp:launch:${'a'.repeat(64)}`, sessionId: UUID, since: '2026-12-19T01:02:03Z' })
+check(ids.thread === `mcp:launch:${'a'.repeat(64)}` && ids.sessionId === UUID && ids.since === '2026-12-19T01:02:03Z', 'real ids and timestamps are kept', JSON.stringify(ids))
+await callTool('t3_thread_show', { thread: `${MARK} ${UUID}` })
+await callTool('get_reply', { session: UUID, since: `${MARK}-${UUID}` })
+await new Promise(r => setTimeout(r, 300))
+check(!readFileSync(logFile, 'utf8').includes(MARK), 'a selector or cursor wrapped around an id does not reach the log')
+
 server.close()
 server.closeAllConnections?.()
 rmSync(dir, { recursive: true, force: true })

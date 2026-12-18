@@ -27,10 +27,10 @@ const CODE_KEYS = new Set(['state', 'status', 'source', 'scope', 'method', 'rout
 const CODE = /^[A-Za-z0-9_.:/-]{0,64}$/
 /** Keys that name a thread, session or point in time: kept only as an opaque id or a timestamp. */
 const ID_KEYS = new Set(['thread', 'sessionId', 'cursor', 'since'])
-const ID_CHARS = /^[A-Za-z0-9:%._-]{1,200}$/
-const ID_CORE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32,}/i
-const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/
-const opaque = (value: string) => TIMESTAMP.test(value) || (ID_CHARS.test(value) && ID_CORE.test(value))
+/** The whole value is an id: an optional T3 prefix (mcp: or mcp:launch:), then one UUID or hex run. */
+const OPAQUE_ID = /^(?:mcp:(?:launch:)?)?(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32,128})$/
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/
+const opaque = (value: string) => TIMESTAMP.test(value) || OPAQUE_ID.test(value)
 
 export function scrub(detail: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {}
@@ -52,7 +52,7 @@ export function errorType(err: unknown): string {
     const code = (err as { code?: unknown }).code
     return typeof code === 'string' && CODE.test(code) ? code : err.name
   }
-  return typeof err
+  return 'Error'
 }
 
 export function logCall(tool: string, detail: Record<string, unknown>): void {

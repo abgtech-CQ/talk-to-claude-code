@@ -591,7 +591,7 @@ result and error. Request lines hold the method, a fixed route template (`/healt
 `/mcp/:secret`, `/voice/ask`, `/:unknown`, ...), the status, the duration, an `aborted` flag
 for a dropped stream, and the first 8 characters of the MCP session id. Every line passes
 through one scrubber in `src/log.ts`: numbers and booleans stay, short status codes stay,
-thread and session ids stay only as opaque ids, and any other text (messages, titles, names,
+thread and session ids stay only when the whole value is an opaque id (a UUID or hex id, optionally prefixed `mcp:` or `mcp:launch:`) and cursors only as bare timestamps, and any other text (messages, titles, names,
 paths, patterns, client details, error messages) is reduced to its length. Errors carry an
 `errorType` instead of their message.
 
