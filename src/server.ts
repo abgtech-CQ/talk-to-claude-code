@@ -14,7 +14,7 @@ import {
   type PendingQuestion,
   type Turn,
 } from './transcript.js'
-import { brief, logCall } from './log.js'
+import { brief, logCall, size } from './log.js'
 import {
   settleThread,
   steerThread,
@@ -888,7 +888,7 @@ export function createServer(): McpServer {
     },
     async ({ session, message, plain_questions, confirm, interrupt }) => {
       describeClientOnce(server)
-      logCall('send_message', { session, message: brief(message), plainQ: plain_questions !== false })
+      logCall('send_message', { session, messageChars: size(message), plainQ: plain_questions !== false })
       try {
         const target = await resolveSession(session)
         assertWritable(target)
@@ -1109,7 +1109,7 @@ export function createServer(): McpServer {
     async ({ session, message, plain_questions, confirm, timeout_seconds }, extra) => {
       const startedAt = Date.now()
       describeClientOnce(server)
-      logCall('ask', { session, message: brief(message), timeout_seconds, progress: wantsProgress(extra as HandlerExtra) })
+      logCall('ask', { session, messageChars: size(message), timeout_seconds, progress: wantsProgress(extra as HandlerExtra) })
       try {
         const target = await resolveSession(session)
         assertWritable(target)
@@ -1392,7 +1392,7 @@ function registerT3Tools(server: McpServer): void {
       describeClientOnce(server)
       return loggedCall(
         't3_thread_start',
-        { project, message: brief(message), title, worktree, branch, provider, model, confirm: confirm !== undefined },
+        { project, messageChars: size(message), title, worktree, branch, provider, model, confirm: confirm !== undefined },
         async startedAt => {
           assertT3Writable()
           if (branch && !worktree) throw new Error('A branch name only applies to a worktree start: also say which base to use.')
@@ -1498,7 +1498,7 @@ function registerT3Tools(server: McpServer): void {
     },
     async ({ thread, message, project }) => {
       describeClientOnce(server)
-      return loggedCall('t3_thread_send', { thread, project, message: brief(message) }, async startedAt => {
+      return loggedCall('t3_thread_send', { thread, project, messageChars: size(message) }, async startedAt => {
         assertT3Writable()
         const projectId = project ? (await resolveProject(project)).id : undefined
         const target = await resolveThread(thread, projectId)
@@ -1707,7 +1707,7 @@ function registerT3Tools(server: McpServer): void {
     },
     async ({ thread, message, project }) => {
       describeClientOnce(server)
-      return loggedCall('t3_thread_steer', { thread, project, message: brief(message) }, async startedAt => {
+      return loggedCall('t3_thread_steer', { thread, project, messageChars: size(message) }, async startedAt => {
         assertT3Writable()
         const projectId = project ? (await resolveProject(project)).id : undefined
         const target = await resolveThread(thread, projectId)
@@ -1971,7 +1971,10 @@ function registerFileTools(server: McpServer): void {
       },
       annotations: READ_ONLY,
     },
-    async args => loggedCall('search_files', { ...args, pattern: brief(args.pattern) }, () => searchFiles(args)),
+    async args => {
+      const { pattern, ...rest } = args
+      return loggedCall('search_files', { ...rest, patternChars: size(pattern) }, () => searchFiles(args))
+    },
   )
 }
 

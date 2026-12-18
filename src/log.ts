@@ -25,6 +25,14 @@ export function logCall(tool: string, detail: Record<string, unknown>): void {
   void ready.then(() => appendFile(target, line)).catch(() => {})
 }
 
+/**
+ * What the log keeps of free text the user wrote or spoke: its length only.
+ * Messages carry personal content, so their words never reach the log.
+ */
+export function size(value: unknown): number {
+  return typeof value === 'string' ? value.length : 0
+}
+
 /** Trim long free text so the log stays readable. */
 export function brief(value: unknown, max = 160): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value)

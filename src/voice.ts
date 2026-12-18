@@ -2,7 +2,7 @@ import { sendUserMessage } from './peer.js'
 import { assertWritable } from './policy.js'
 import { resolveSession } from './registry.js'
 import { collectSince, speak } from './server.js'
-import { brief, logCall } from './log.js'
+import { brief, logCall, size } from './log.js'
 
 /**
  * Spoken-word surface, driven by Siri Shortcuts.
@@ -47,7 +47,7 @@ function answerFrom(turns: Awaited<ReturnType<typeof collectSince>>['turns']): s
 
 /** Deliver a prompt and answer immediately if the session is quick about it. */
 export async function voiceAsk(session: string, message: string, waitSeconds: number): Promise<string> {
-  logCall('voice.ask', { session, message: brief(message) })
+  logCall('voice.ask', { session, messageChars: size(message) })
   const target = await resolveSession(session)
   assertWritable(target)
 

@@ -1,6 +1,7 @@
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
+import { logCall } from './log.js'
 import { createServer } from './server.js'
 import { voiceAsk, voiceReply } from './voice.js'
 
@@ -121,9 +122,37 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
     return query !== null && tokenMatches(options.token, query)
   }
 
+  /**
+   * One line per HTTP request: method, route, status and duration. The route
+   * drops the secret wherever it sits (any path segment, or ?token=), and the
+   * line holds no body, header or address, so nothing personal is kept.
+   */
+  const route = (url: URL): string => {
+    const segments = url.pathname
+      .split('/')
+      .map(segment => (options.token && segment && tokenMatches(options.token, segment) ? ':token' : segment))
+    return segments.join('/')
+  }
+
   const server = http.createServer(async (req, res) => {
+    const startedAt = Date.now()
+    let url: URL
     try {
-      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
+      url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
+    } catch {
+      send(res, 400, { error: 'bad request' })
+      return
+    }
+    res.once('finish', () => {
+      logCall('http', {
+        method: req.method,
+        route: route(url),
+        status: res.statusCode,
+        ms: Date.now() - startedAt,
+        ...(typeof req.headers['mcp-session-id'] === 'string' ? { mcpSession: req.headers['mcp-session-id'].slice(0, 8) } : {}),
+      })
+    })
+    try {
 
       if (req.method === 'OPTIONS') {
         res.writeHead(204, {
