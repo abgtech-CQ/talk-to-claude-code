@@ -48,11 +48,14 @@ try {
   await allowed('sess-worker', 'w', true, 'the name and id list still works')
 
   const { pick } = await import('../dist/t3.js')
-  const titles = ['Master-Orchestrator', 'Manager - Ollie', 'rememberwren manager', 'manager-rememberwren', 'Manager - Rarechange']
+  const titles = ['Master-Orchestrator', 'Manager - Ollie', 'rememberwren manager', 'manager-rememberwren', 'Manager - Rarechange', 'where2hunt manager']
   for (const [said, want] of [
     ['the Ollie manager', 'Manager - Ollie'],
     ['rare change manager', 'Manager - Rarechange'],
     ['master thread', 'Master-Orchestrator'],
+    ['where to hunt manager', 'where2hunt manager'],
+    ['where 2 hunt manager', 'where2hunt manager'],
+    ['where to hunt', 'where2hunt manager'],
     ['the master orchestrator', 'Master-Orchestrator'],
     ['manager-rememberwren', 'manager-rememberwren'],
     ['remember wren manager', undefined],

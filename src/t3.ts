@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { managerKey } from './registry.js'
+import { asSaid, managerKey } from './registry.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import os from 'node:os'
@@ -407,7 +407,7 @@ export function readMessages(threadId: string, limit: number): Promise<T3Message
 // ---------------------------------------------------------------------------
 // Names to ids. A voice user says names, never ids.
 
-const normalise = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+const normalise = (value: string) => asSaid(value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''))
 
 const words = (value: string) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).sort().join(' ')
 
