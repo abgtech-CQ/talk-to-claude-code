@@ -47,7 +47,13 @@ try {
   process.env.CLAUDE_REMOTE_MCP_ALLOW = 'sess-worker'
   await allowed('sess-worker', 'w', true, 'the name and id list still works')
 
-  const { pick } = await import('../dist/t3.js')
+  const { pick, say } = await import('../dist/t3.js')
+  const spoken = say("Nothing after [Master-Orchestrator](t3-thread://v2/ab-12/mcp:e08f)'s order, see https://x.test/a/b.")
+  if (spoken !== "Nothing after Master-Orchestrator's order, see a link.") failed++
+  console.log(`${spoken === "Nothing after Master-Orchestrator's order, see a link." ? 'ok' : 'FAIL'} - a link is spoken as its text`)
+  const bare = say(`Started mcp:3907144c-06a7-469f-9bbe-3eddfdcdc4d1 and mcp:launch:${'ab'.repeat(32)} at 10:30.`)
+  if (bare !== 'Started an id and an id at 10:30.') failed++
+  console.log(`${bare === 'Started an id and an id at 10:30.' ? 'ok' : 'FAIL'} - a bare id is not read out`)
   const titles = ['Master-Orchestrator', 'Manager - Ollie', 'rememberwren manager', 'manager-rememberwren', 'Manager - Rarechange', 'where2hunt manager', 'Ollie V2 Review']
   for (const [said, want] of [
     ['the Ollie manager', 'Manager - Ollie'],

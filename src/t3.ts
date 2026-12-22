@@ -1081,6 +1081,11 @@ export function isBusy(status: string | undefined): boolean {
 export function say(value: string, max = 160): string {
   const line = value.split('\n').map(l => l.trim()).find(l => l.length > 0) ?? ''
   const plain = line
+    // A link is spoken as its text, and a bare address not at all: nobody wants the id read out.
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+?(?=[.,;:!?)]*(?:\s|$))/gi, 'a link')
+    // The same for an id on its own: a UUID or a long hex run, with or without its prefix.
+    .replace(/\b(?:mcp:(?:launch:)?)?(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,})\b/gi, 'an id')
     .replace(/[*`#]/g, '')
     .replace(/\s*—\s*/g, ' - ')
     .replace(/\s+/g, ' ')
