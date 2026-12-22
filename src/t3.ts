@@ -289,6 +289,19 @@ async function withDb<T>(use: (query: (sql: string, ...params: (string | number)
   }
 }
 
+/**
+ * The thread ids in an allow-list file: one per line, `#` starts a comment.
+ * Throws when it cannot be read.
+ */
+export function listedThreadIds(file: string): Set<string> {
+  return new Set(
+    readFileSync(file, 'utf8')
+      .split('\n')
+      .map(line => line.replace(/(^|\s)#.*/, '').trim())
+      .filter(Boolean),
+  )
+}
+
 /** The T3 thread a Claude Code session belongs to, by the session's own id. */
 export function threadIdsForSession(sessionId: string): Promise<string[]> {
   return withDb(query =>
@@ -512,13 +525,23 @@ export async function resolveThread(ref: string, projectId?: string): Promise<Re
 
 /**
  * "Map my lot manager" when its title is "Manager - MML": the manager threads
- * of the project whose name or folder is the rest of what was said.
+ * of the project whose name or folder is the rest of what was said. The listed
+ * managers count whatever they are titled; without one, a title saying so does.
  */
 async function managersOfProject(ref: string, threads: T3Thread[]): Promise<T3Thread[]> {
   const key = managerKey(ref)
   if (!key) return []
   const projects = (await listProjects()).filter(p => [p.title, path.basename(p.root)].some(n => normalise(n) === key))
-  return threads.filter(t => projects.some(p => p.id === t.projectId) && /\bmanager\b/i.test(t.title))
+  const inProject = threads.filter(t => projects.some(p => p.id === t.projectId))
+  const file = process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE
+  let ids = new Set<string>()
+  try {
+    if (file) ids = listedThreadIds(file)
+  } catch {
+    // No list to go by: titles decide.
+  }
+  const listed = inProject.filter(t => ids.has(t.id))
+  return listed.length > 0 ? listed : inProject.filter(t => /\bmanager\b/i.test(t.title))
 }
 
 // ---------------------------------------------------------------------------
