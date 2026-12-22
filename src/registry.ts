@@ -146,6 +146,9 @@ function normalise(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, '')
 }
 
+/** A "2" inside a word is heard as "to": "where2hunt" is said "where to hunt". */
+export const asSaid = (joined: string): string => joined.replace(/(?<=\p{L})2(?=\p{L})/gu, 'to')
+
 /**
  * How a manager is named out loud: "the Ollie manager", "Ollie manager" and
  * "Manager - Ollie" are one key, and so are "rare change" and "rarechange".
@@ -154,7 +157,7 @@ function normalise(value: string): string {
 export function managerKey(value: string): string | undefined {
   const words = (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => w !== 'the' && w !== 'thread')
   if (!words.includes('manager')) return undefined
-  return words.filter(w => w !== 'manager').join('') || undefined
+  return asSaid(words.filter(w => w !== 'manager').join('')) || undefined
 }
 
 /** Levenshtein distance, capped — only used to forgive a few characters. */

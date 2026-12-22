@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { managerKey } from './registry.js'
+import { asSaid, managerKey } from './registry.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import os from 'node:os'
@@ -421,9 +421,13 @@ export function pick<T>(items: T[], ref: string, keys: (item: T) => string[]): {
     // Two threads that sound alike are both named back, never silently chosen.
     (_: string, raw: string) => spoken !== undefined && managerKey(raw) === spoken,
     (key: string) => key === wanted,
+    (key: string) => asSaid(key) === asSaid(wanted),
     (_: string, raw: string) => words(raw) === words(ref),
+    // As written first, so "Ollie V2" still starts "Ollie V2 Review"; then as heard.
     (key: string) => key.startsWith(wanted),
+    (key: string) => asSaid(key).startsWith(asSaid(wanted)),
     (key: string) => key.includes(wanted),
+    (key: string) => asSaid(key).includes(asSaid(wanted)),
   ]
   for (const test of tests) {
     const hits = items.filter(item => keys(item).some(key => test(normalise(key), key)))
@@ -531,7 +535,7 @@ export async function resolveThread(ref: string, projectId?: string): Promise<Re
 async function managersOfProject(ref: string, threads: T3Thread[]): Promise<T3Thread[]> {
   const key = managerKey(ref)
   if (!key) return []
-  const projects = (await listProjects()).filter(p => [p.title, path.basename(p.root)].some(n => normalise(n) === key))
+  const projects = (await listProjects()).filter(p => [p.title, path.basename(p.root)].some(n => asSaid(normalise(n)) === key))
   const inProject = threads.filter(t => projects.some(p => p.id === t.projectId))
   const file = process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE
   let ids = new Set<string>()
