@@ -288,6 +288,17 @@ async function withDb<T>(use: (query: (sql: string, ...params: (string | number)
   }
 }
 
+/** The T3 thread a Claude Code session belongs to, by the session's own id. */
+export function threadIdsForSession(sessionId: string): Promise<string[]> {
+  return withDb(query =>
+    query(
+      'select thread_id as id from orchestration_v2_projection_provider_threads ' +
+        "where json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?",
+      sessionId,
+    ).map(row => String(row.id)),
+  )
+}
+
 export function listProjects(): Promise<T3Project[]> {
   return withDb(query =>
     query(
