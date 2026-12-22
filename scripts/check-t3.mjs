@@ -399,6 +399,12 @@ ${JSON.stringify(lastCli())}`)
 
   const byProject = await call('t3_thread_show', { thread: 'map my lot manager' })
   check(!byProject.isError && /SPEAK: Manager - MML/.test(byProject.text), "a manager is found by its project's name", byProject.text)
+  const listFile = path.join(dir, 'managers.txt')
+  writeFileSync(listFile, 'thr-b1 # Beta Site manager\n')
+  process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE = listFile
+  const listed = await call('t3_thread_show', { thread: 'beta site manager' })
+  check(!listed.isError && /SPEAK: Redesign homepage/.test(listed.text), 'a listed manager is found by its project whatever its title', listed.text)
+  delete process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE
 
   // Show, from the database: the last reply behind newer user messages, never its thinking.
   const showCalls = cliCalls().length

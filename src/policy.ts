@@ -1,6 +1,5 @@
-import { readFileSync } from 'node:fs'
 import type { LiveSession } from './registry.js'
-import { threadIdsForSession } from './t3.js'
+import { listedThreadIds, threadIdsForSession } from './t3.js'
 
 /**
  * Write access is deliberately conservative: reading the fleet is always
@@ -58,12 +57,7 @@ function matches(session: LiveSession, entries: string[]): boolean {
  */
 async function inThreadsFile(session: LiveSession, file: string): Promise<boolean> {
   try {
-    const ids = new Set(
-      readFileSync(file, 'utf8')
-        .split('\n')
-        .map(line => line.replace(/(^|\s)#.*/, '').trim())
-        .filter(Boolean),
-    )
+    const ids = listedThreadIds(file)
     return (await threadIdsForSession(session.sessionId)).some(id => ids.has(id))
   } catch {
     return false
