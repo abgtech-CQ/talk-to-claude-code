@@ -49,7 +49,7 @@ function answerFrom(turns: Awaited<ReturnType<typeof collectSince>>['turns']): s
 export async function voiceAsk(session: string, message: string, waitSeconds: number): Promise<string> {
   logCall('voice.ask', { session, messageChars: size(message) })
   const target = await resolveSession(session)
-  assertWritable(target)
+  await assertWritable(target)
 
   const sentAt = new Date().toISOString()
   const result = await sendUserMessage(target, message)

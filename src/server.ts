@@ -671,7 +671,7 @@ function renderProgress(label: string, progress: Progress): string {
  */
 export function createServer(): McpServer {
   const server = new McpServer(
-    { name: 'talk-to-claude-code', version: '0.1.0' },
+    { name: 'talk-to-claude-code', title: 'Talk to Claude Code', version: '0.1.0' },
     {
       capabilities: { logging: {} },
       instructions:
@@ -891,7 +891,7 @@ export function createServer(): McpServer {
       logCall('send_message', { session, messageChars: size(message), plainQ: plain_questions !== false })
       try {
         const target = await resolveSession(session)
-        assertWritable(target)
+        await assertWritable(target)
 
         const label = target.label
 
@@ -1112,7 +1112,7 @@ export function createServer(): McpServer {
       logCall('ask', { session, messageChars: size(message), timeout_seconds, progress: wantsProgress(extra as HandlerExtra) })
       try {
         const target = await resolveSession(session)
-        assertWritable(target)
+        await assertWritable(target)
 
         const sentAt = nextSentAt()
         const doConfirm = confirm !== false && runtime.confirmPlan
@@ -1231,7 +1231,7 @@ export function createServer(): McpServer {
     async ({ session, name }) => {
       try {
         const target = await resolveSession(session)
-        assertWritable(target)
+        await assertWritable(target)
         await renameSession(target, name)
         return text(`Renamed session ${target.sessionId.slice(0, 8)} to '${name}'.`)
       } catch (err) {

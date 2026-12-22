@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs'
 import type { LiveSession } from './registry.js'
+import { threadIdsForSession } from './t3.js'
 
 /**
  * Write access is deliberately conservative: reading the fleet is always
@@ -7,6 +9,8 @@ import type { LiveSession } from './registry.js'
  *
  *   CLAUDE_REMOTE_MCP_READONLY=1     disable every write tool
  *   CLAUDE_REMOTE_MCP_ALLOW=a,b      only these sessions accept writes
+ *   CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE=path
+ *                                    also accept the sessions of these T3 threads
  *   CLAUDE_REMOTE_MCP_DENY=c,d       these sessions never accept writes
  *   CLAUDE_REMOTE_MCP_ALLOW_SELF=1   permit writing to our own host session
  */
@@ -47,8 +51,27 @@ function matches(session: LiveSession, entries: string[]): boolean {
   return entries.some(entry => identifiers.includes(entry))
 }
 
+/**
+ * Whether the session belongs to a T3 thread listed in the file: one thread id
+ * per line, `#` starts a comment. Read on every call, so an edit applies at
+ * once. Anything that cannot be read allows nothing.
+ */
+async function inThreadsFile(session: LiveSession, file: string): Promise<boolean> {
+  try {
+    const ids = new Set(
+      readFileSync(file, 'utf8')
+        .split('\n')
+        .map(line => line.replace(/(^|\s)#.*/, '').trim())
+        .filter(Boolean),
+    )
+    return (await threadIdsForSession(session.sessionId)).some(id => ids.has(id))
+  } catch {
+    return false
+  }
+}
+
 /** Throw with an actionable message if this session may not be written to. */
-export function assertWritable(session: LiveSession): void {
+export async function assertWritable(session: LiveSession): Promise<void> {
   const label = session.label
 
   if (isReadOnly()) {
@@ -67,9 +90,9 @@ export function assertWritable(session: LiveSession): void {
   }
 
   const allow = list('CLAUDE_REMOTE_MCP_ALLOW')
-  if (allow.length > 0 && !matches(session, allow)) {
-    throw new Error(
-      `Session '${label}' is not in CLAUDE_REMOTE_MCP_ALLOW (${allow.join(', ')}), so it cannot be messaged.`,
-    )
-  }
+  const threadsFile = process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE
+  if (allow.length === 0 && !threadsFile) return
+  if (matches(session, allow)) return
+  if (threadsFile && (await inThreadsFile(session, threadsFile))) return
+  throw new Error(`Session '${label}' is not on this server's allow list, so it cannot be messaged.`)
 }

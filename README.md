@@ -607,6 +607,7 @@ token, they can only touch the tracking folder (see [Tracking folder](#tracking-
 |---|---|
 | `CLAUDE_REMOTE_MCP_READONLY=1` | Disable every write tool |
 | `CLAUDE_REMOTE_MCP_ALLOW=a,b` | Only these sessions accept writes |
+| `CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE=path` | Also accept the sessions of the T3 Code threads listed in this file (one thread id per line, `#` comments), matched by id so a rename changes nothing. Read on every write; an unreadable file allows nothing. Does not apply to the `t3_thread_*` tools |
 | `CLAUDE_REMOTE_MCP_DENY=c,d` | These sessions never accept writes |
 | `CLAUDE_REMOTE_MCP_ALLOW_SELF=1` | Permit writing to the session hosting this server |
 
