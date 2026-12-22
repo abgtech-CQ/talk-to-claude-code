@@ -399,7 +399,7 @@ ${JSON.stringify(lastCli())}`)
   const showCalls = cliCalls().length
   const shown = await call('t3_thread_show', { thread: 'release notes', messages: 2 })
   check(
-    /SPEAK: Write release notes is done\. Last reply: Done - notes are in RELEASE\.md\.$/m.test(shown.text),
+    /SPEAK: Write release notes is done\. No reply to the latest message yet\. The one before was: Done - notes are in RELEASE\.md\.$/m.test(shown.text),
     'show speaks the status and the last reply, plain and on one line',
     shown.text,
   )
@@ -413,7 +413,7 @@ ${JSON.stringify(lastCli())}`)
   const viaCli = await call('t3_thread_show', { thread: 'mcp:elsewhere' })
   check(
     JSON.stringify(lastCli()?.args) === JSON.stringify(['thread', 'show', '--messages', '50', '--json', 'mcp:elsewhere']) &&
-      /Last reply: Fixed the login bug - tests pass\./.test(viaCli.text),
+      /No reply to the latest message yet\. The one before was: Fixed the login bug - tests pass\./.test(viaCli.text),
     'show for an unknown id reads a 50-message window from the CLI',
     `${viaCli.text}\n${JSON.stringify(lastCli())}`,
   )

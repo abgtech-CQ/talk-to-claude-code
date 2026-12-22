@@ -46,6 +46,22 @@ try {
   await allowed('sess-manager', 'm', false, 'an unreadable file allows nothing')
   process.env.CLAUDE_REMOTE_MCP_ALLOW = 'sess-worker'
   await allowed('sess-worker', 'w', true, 'the name and id list still works')
+
+  const { pick } = await import('../dist/t3.js')
+  const titles = ['Master-Orchestrator', 'Manager - Ollie', 'rememberwren manager', 'manager-rememberwren', 'Manager - Rarechange']
+  for (const [said, want] of [
+    ['the Ollie manager', 'Manager - Ollie'],
+    ['rare change manager', 'Manager - Rarechange'],
+    ['master thread', 'Master-Orchestrator'],
+    ['the master orchestrator', 'Master-Orchestrator'],
+    ['manager-rememberwren', 'manager-rememberwren'],
+    ['remember wren manager', undefined],
+  ]) {
+    const got = pick(titles, said, t => [t])
+    const ok = got.match === want && (want !== undefined || got.candidates.length === 2)
+    if (!ok) failed++
+    console.log(`${ok ? 'ok' : 'FAIL'} - "${said}" ${want ? `is ${want}` : 'asks which'}`)
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }

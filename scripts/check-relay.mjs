@@ -264,6 +264,21 @@ console.log('{"ok":true}')
   check(/went in as the answer/.test(answer.text) && !/state=queued/.test(answer.text), 'a message to a waiting T3 thread is reported as its answer', answer.text)
   append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'q1', content: 'Yes' }] } })
 
+  // Two threads answer to the spoken name, one of them asleep: ask, never pick.
+  const two = new (await import('node:sqlite')).DatabaseSync(t3Db)
+  two.exec(`create table projection_projects (project_id text, title text);
+    create table orchestration_v2_projection_threads (thread_id text, project_id text, title text, updated_at text,
+      archived_at text, deleted_at text, payload_json text);
+    create table orchestration_v2_projection_runs (thread_id text, ordinal integer, status text);
+    create table orchestration_v2_projection_runtime_requests (thread_id text, status text);`)
+  for (const [id, title] of [['mcp:a', 'fake manager'], ['mcp:b', 'manager-fake']]) {
+    two.prepare("insert into orchestration_v2_projection_threads values (?, 'p', ?, '2026', null, null, ?)").run(id, title,
+      JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: null }))
+  }
+  two.close()
+  const which = await call('send_message', { session: 'the fake manager', message: 'Hello.', ...quiet })
+  check(/matches several threads/.test(which.text), 'a name two managers answer to sends nothing and asks which', which.text)
+
   // A send T3 is slow with is not called delivered, and a late failure is reported.
   writeFileSync(cli, `#!${process.execPath}\nsetTimeout(() => process.exit(1), 2500)\nprocess.stdin.resume()\n`, { mode: 0o755 })
   process.env.T3_CLI_TIMEOUT_MS = '500'
