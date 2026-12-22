@@ -18,6 +18,7 @@ import { brief, errorType, logCall, size } from './log.js'
 import {
   settleThread,
   steerThread,
+  threadIdsForSession,
   stopThread,
   checkId,
   isBusy,
@@ -61,7 +62,8 @@ function sendFix(session: LiveSession): string {
   )
 }
 
-function describe(session: LiveSession): string {
+async function describe(session: LiveSession): Promise<string> {
+  const allowed = await assertWritable(session).then(() => true, () => false)
   const bits = [
     `name: ${session.label}`,
     ...(session.title && session.title !== session.name ? [`registry name: ${session.name}`] : []),
@@ -69,7 +71,9 @@ function describe(session: LiveSession): string {
     `pid: ${session.pid}`,
     `cwd: ${session.cwd}`,
     `status: ${session.status ?? 'unknown'}`,
-    `can be messaged: ${session.socketPath ? 'yes' : `no — read-only (${sendFix(session)})`}`,
+    `can be messaged: ${
+      !allowed ? 'no — not allowed' : session.socketPath ? 'yes' : `no — read-only (${sendFix(session)})`
+    }`,
     'can be read: yes (transcripts do not need a socket)',
     `remote control: ${session.remoteControlled ? session.bridgeSessionId : 'not mirrored'}`,
   ]
@@ -92,6 +96,12 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 interface SentPrompt {
   text: string
   sentAt: string
+  /** The T3 CLI is still sending it. */
+  inFlight?: boolean
+  /** Why the send failed after the call had stopped waiting for it. */
+  failed?: string
+  /** It answered the session's open question, so it never appears as a prompt of its own. */
+  answer?: boolean
 }
 
 let lastSentMs = 0
@@ -597,7 +607,7 @@ function progressReporter(
  * "poll again or stop" from this text alone, so the decision must not depend on
  * interpreting prose.
  */
-function renderProgress(label: string, progress: Progress): string {
+function renderProgress(label: string, progress: Progress, t3 = false): string {
   // Elapsed time is in the header on purpose: with no new output the response
   // would otherwise be byte-identical poll after poll, and a model reading three
   // identical results concludes nothing is happening and gives up.
@@ -621,6 +631,13 @@ function renderProgress(label: string, progress: Progress): string {
   if (progress.status === 'waiting' || progress.questions.length > 0) {
     // The form itself, not a pointer to it: the user cannot see the session's
     // screen, and reading the choices out is the whole point of relaying.
+    if (progress.questions.length > 0 && t3) {
+      return (
+        `${header}\nSTOP POLLING — the session put a question to the user and cannot continue until it is ` +
+        'answered. Read it out with its options, then send what they say with send_message: it goes in as ' +
+        `the answer.\n\n${formatQuestions(progress.questions)}`
+      )
+    }
     if (progress.questions.length > 0) {
       return (
         `${header}\nSTOP POLLING — the session put a question to the user and cannot continue until it is ` +
@@ -765,13 +782,17 @@ export function createServer(): McpServer {
         const sessions = await listSessions()
         if (sessions.length === 0) return text('No live Claude Code sessions found.')
 
-        const reachable = sessions.filter(s => s.socketPath)
-        const blocked = sessions.filter(s => !s.socketPath)
+        // Name only the sessions a send would be accepted for.
+        const allowed = await Promise.all(
+          sessions.map(s => (isReadOnly() ? true : assertWritable(s).then(() => true, () => false))),
+        )
+        const reachable = sessions.filter((s, i) => s.socketPath && allowed[i])
+        const blocked = sessions.filter(s => !reachable.includes(s))
         const mode = isReadOnly() ? ' (read-only: write tools disabled)' : ''
 
         if (detailed) {
           const shown = include_unreachable ? sessions : reachable
-          const body = shown.map(s => `- ${describe(s)}`).join('\n\n')
+          const body = (await Promise.all(shown.map(describe))).map(d => `- ${d}`).join('\n\n')
           const onboard = runtime.preferencesSet ? '' : ONBOARDING
           return text(`${shown.length} session(s):\n\n${body}${mode}${onboard}`)
         }
@@ -779,8 +800,7 @@ export function createServer(): McpServer {
         if (reachable.length === 0) {
           return text(
             `No session can be messaged. ${blocked.length} are running and can still be read with ` +
-              'read_transcript, but they predate the messaging socket — restart them on Claude Code 2.1.229+ ' +
-              'to send to them.',
+              'read_transcript. A T3 Code thread can still be messaged with t3_thread_send.',
           )
         }
 
@@ -813,7 +833,7 @@ export function createServer(): McpServer {
     },
     async ({ session }) => {
       try {
-        return text(describe(await resolveSession(session)))
+        return text(await describe(await resolveSession(session)))
       } catch (err) {
         return failure(err)
       }
@@ -880,13 +900,14 @@ export function createServer(): McpServer {
           .optional()
           .describe(
             'Deliver ahead of the queue, dismissing whatever prompt the session is parked on (default false). ' +
-              'Use it only when the user says to cancel or stop — it does NOT answer a question the session ' +
+              'Not for T3 Code thread sessions. Use it only when the user says to cancel or stop — it does NOT answer a question the session ' +
               'asked: the session records the prompt as declined and will not take a relayed claim as the ' +
               "user's decision. Their real answer has to be given in the session itself.",
           ),
       },
     },
     async ({ session, message, plain_questions, confirm, interrupt }) => {
+      const startedAt = Date.now()
       describeClientOnce(server)
       logCall('send_message', { session, messageChars: size(message), plainQ: plain_questions !== false })
       try {
@@ -901,19 +922,20 @@ export function createServer(): McpServer {
           message +
           (plain_questions === false ? '' : PLAIN_QUESTIONS_NOTE) +
           (doConfirm ? CONFIRM_PLAN_NOTE : '')
-        const result = await sendUserMessage(target, delivered, {
-          receipts,
-          receiptTimeoutMs: 2000,
-          interrupt: interrupt === true,
-        })
+        const prompt: SentPrompt = { text: delivered, sentAt }
+        const result = await deliver(target, prompt, message, receipts, startedAt, interrupt === true)
 
         if (result.status && result.status !== 'delivered') {
           logCall('send_message.result', { sessionId: target.sessionId, status: result.status })
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
 
-        const prompt: SentPrompt = { text: delivered, sentAt }
-        const anchor = await anchorFor(target, prompt)
+        if (result.pending) {
+          addPending(target.sessionId, prompt)
+          logCall('send_message.result', { sessionId: target.sessionId, cursor: sentAt, pending: true })
+          return text(pendingSend(label, sentAt))
+        }
+        const anchor = prompt.answer ? sentAt : await anchorFor(target, prompt)
         const cursor = anchor ?? sentAt
         const queued = anchor === undefined
         if (queued) addPending(target.sessionId, prompt)
@@ -924,13 +946,14 @@ export function createServer(): McpServer {
             (queued
               ? 'The session is finishing earlier work; your prompt waits its turn in the queue.\n'
               : '') +
+            (prompt.answer ? ANSWERED_NOTE : '') +
             'Prompt delivered. You will NOT receive the answer here.\n' +
             `Next required call: get_reply session="${label}" since="${cursor}"\n` +
             'It returns when there is something new; follow the directive in its result. Only check with ' +
             'get_reply from here: do not resend or reword this question.',
         )
       } catch (err) {
-        return failure(err)
+        return failure(withThreadHint(err))
       }
     },
   )
@@ -962,7 +985,22 @@ export function createServer(): McpServer {
     // and move the cursor forward rather than reporting the wrong answer.
     const pollBudgetMs = budgetFor(waitSeconds ?? runtime.delaySeconds ?? NARRATION_WAIT_SECONDS, MIN_WAIT_SECONDS) * 1000
     const pending = usable ? pendingDelivery.get(target.sessionId)?.get(since!) : undefined
-    if (pending) {
+    if (pending?.failed) {
+      removePending(target.sessionId, pending)
+      logCall(`${tool}.result`, { sessionId: target.sessionId, state: 'failed' })
+      return text(
+        `[session=${label} state=failed cursor="${from}"]\n` +
+          `SPEAK: Your message to ${label} did not get through.\n` +
+          `STOP POLLING. T3 reported: ${brief(pending.failed, 200)}. Ask the user whether to send it again.`,
+      )
+    }
+    if (pending?.inFlight) {
+      await sleep(withinCeiling(pollBudgetMs, startedAt))
+      return text(pendingSend(label, from))
+    }
+    if (pending?.answer) {
+      removePending(target.sessionId, pending)
+    } else if (pending) {
       const at = await deliveredAt(target.sessionId, pending)
       if (at) {
         removePending(target.sessionId, pending)
@@ -976,6 +1014,16 @@ export function createServer(): McpServer {
           // clears on its own, and saying "still queued" invites a poll
           // loop that spins until someone gives up.
           const questions = await readPendingQuestions(target.sessionId)
+          const t3 = await isT3Session(target.sessionId)
+          if (t3 && questions.length > 0) {
+            logCall(`${tool}.result`, { sessionId: target.sessionId, state: 'blocked', waited })
+            return text(
+              `[session=${label} state=blocked status=${status} elapsed=${waited}s cursor="${from}"]\n` +
+                `SPEAK: ${label} is waiting on a question, and your earlier message is queued behind it.\n` +
+                'STOP POLLING. Read the question below out loud, and send the answer with send_message: ' +
+                `it goes in as the answer.\n\n${formatQuestions(questions)}`,
+            )
+          }
           if (status === 'waiting' || questions.length > 0) {
             logCall(`${tool}.result`, { sessionId: target.sessionId, state: 'blocked', waited })
             return text(
@@ -1020,7 +1068,7 @@ export function createServer(): McpServer {
       { returnOnStep: true },
     )
     logCall(`${tool}.result`, { sessionId: target.sessionId, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
-    return text(renderProgress(label, progress) + damaged)
+    return text(renderProgress(label, progress, await isT3Session(target.sessionId)) + damaged)
   }
 
   server.registerTool(
@@ -1061,7 +1109,7 @@ export function createServer(): McpServer {
         const target = await resolveSession(session)
         return await checkOnce('get_reply', target, since, wait_seconds, startedAt, extra as HandlerExtra)
       } catch (err) {
-        return failure(err)
+        return failure(withThreadHint(err))
       }
     },
   )
@@ -1120,7 +1168,8 @@ export function createServer(): McpServer {
           message +
           (plain_questions === false ? '' : PLAIN_QUESTIONS_NOTE) +
           (doConfirm ? CONFIRM_PLAN_NOTE : '')
-        const result = await sendUserMessage(target, delivered, { receipts, receiptTimeoutMs: 2000 })
+        const prompt: SentPrompt = { text: delivered, sentAt }
+        const result = await deliver(target, prompt, message, receipts, startedAt)
         const label = target.label
 
         if (result.status && result.status !== 'delivered') {
@@ -1128,8 +1177,12 @@ export function createServer(): McpServer {
           return text(`Message to '${label}' was ${result.status}. ${result.reason ?? ''}`.trim())
         }
 
-        const prompt: SentPrompt = { text: delivered, sentAt }
-        const anchored = await anchorFor(target, prompt)
+        if (result.pending) {
+          addPending(target.sessionId, prompt)
+          logCall('ask.result', { sessionId: target.sessionId, state: 'pending' })
+          return text(pendingSend(label, sentAt))
+        }
+        const anchored = prompt.answer ? sentAt : await anchorFor(target, prompt)
         if (anchored === undefined) {
           // Queued behind earlier work: what the session says now is not this
           // answer, so check it the way get_reply does, from this prompt's cursor.
@@ -1143,9 +1196,10 @@ export function createServer(): McpServer {
         const budget = withinCeiling(budgetFor(timeout_seconds, ASK_FLOOR_SECONDS) * 1000, startedAt)
         const progress = await collectSince(target, since, budget, progressReporter(extra as HandlerExtra, server))
         logCall('ask.result', { sessionId: target.sessionId, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
-        return text(renderProgress(label, progress))
+        const rendered = renderProgress(label, progress, await isT3Session(target.sessionId))
+        return text(prompt.answer ? `${rendered}\n${ANSWERED_NOTE}` : rendered)
       } catch (err) {
-        return failure(err)
+        return failure(withThreadHint(err))
       }
     },
   )
@@ -1277,6 +1331,75 @@ function assertT3Writable(): void {
  */
 const worktreeConfirms = new Map<string, { args: string; expires: number }>()
 const CONFIRM_TTL_MS = 5 * 60_000
+
+const isT3Session = async (sessionId: string): Promise<boolean> =>
+  (await threadIdsForSession(sessionId).catch(() => [])).length > 0
+
+/**
+ * Hand a prompt to a session. A session that belongs to a T3 Code thread gets it
+ * through T3: its messaging socket accepts the write and the prompt can vanish
+ * without a receipt, so "delivered" could not be trusted. Others use the socket.
+ *
+ * A thread waiting on a question takes the next message as its answer, so it is
+ * sent bare, without the relay notes.
+ */
+async function deliver(
+  target: LiveSession,
+  prompt: SentPrompt,
+  bare: string,
+  receipts: ReceiptListener,
+  startedAt: number,
+  interrupt = false,
+): Promise<{ status?: string; reason?: string; pending?: boolean }> {
+  const [threadId] = await threadIdsForSession(target.sessionId).catch(() => [])
+  if (!threadId) return sendUserMessage(target, prompt.text, { receipts, receiptTimeoutMs: 2000, interrupt })
+  if (interrupt) {
+    throw new Error(
+      `Nothing was sent: '${target.label}' is a T3 Code thread, which cannot be interrupted this way. ` +
+        'Use t3_thread_stop to stop it, then send again, or t3_thread_steer to add to what it is doing.',
+    )
+  }
+  prompt.answer = (await readPendingQuestions(target.sessionId)).length > 0
+  const late = logLate('send_message', { thread: threadId })
+  const { timedOut } = await runCli(['thread', 'send', '--json', threadId, '-'], {
+    stdin: prompt.answer ? bare : prompt.text,
+    timeoutMs: cliBudget(startedAt),
+    onLate: outcome => {
+      prompt.inFlight = false
+      if (!outcome.ok) prompt.failed = String(outcome.error)
+      late(outcome)
+    },
+  })
+  if (timedOut) {
+    prompt.inFlight = true
+    return { pending: true }
+  }
+  // The answer reaches the transcript a moment after T3 takes it.
+  for (let i = 0; prompt.answer && i < 8 && (await readPendingQuestions(target.sessionId)).length > 0; i++) {
+    await sleep(375)
+  }
+  return {}
+}
+
+/** What a send says while the T3 CLI has not finished it. */
+function pendingSend(label: string, cursor: string): string {
+  return (
+    `[session=${label} state=pending cursor="${cursor}"]\n` +
+    `SPEAK: T3 is slow right now; your message to ${label} is still on its way.\n` +
+    'It is NOT confirmed. Do not send it again: ' +
+    NEXT_CHECK_DIRECTIVE(cursor, true)
+  )
+}
+
+const ANSWERED_NOTE = 'It went in as the answer to the question the session was waiting on. Tell the user that.\n'
+
+/** Say where to go when no running session has the name: an idle T3 thread has none. */
+function withThreadHint(err: unknown): unknown {
+  if (err instanceof Error && /No live session matches/i.test(err.message)) {
+    return new Error(`${err.message} If it is a T3 Code thread, it may just be idle: send with t3_thread_send and check with t3_thread_show.`)
+  }
+  return err
+}
 
 /** Run a tool body (T3 or files) with entry, result and error logging. */
 async function loggedCall(

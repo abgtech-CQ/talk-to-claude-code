@@ -219,6 +219,59 @@ try {
   ])
   check(cursorOf(c1.text) !== cursorOf(c2.text), 'simultaneous sends get distinct cursors', `${c1.text}\n${c2.text}`)
   hold = false
+
+  // A session that belongs to a T3 thread is reached through T3, not the socket.
+  const t3Db = path.join(dir, 'state.sqlite')
+  const db = new (await import('node:sqlite')).DatabaseSync(t3Db)
+  db.exec('create table orchestration_v2_projection_provider_threads (thread_id text, payload_json text)')
+  db.prepare('insert into orchestration_v2_projection_provider_threads values (?, ?)').run(
+    'mcp:boss',
+    JSON.stringify({ nativeThreadRef: { nativeId: sessionId } }),
+  )
+  db.close()
+  const cli = path.join(dir, 'fake-t3.mjs')
+  writeFileSync(
+    cli,
+    `#!${process.execPath}
+import { appendFileSync } from 'node:fs'
+let text = ''
+for await (const chunk of process.stdin) text += chunk
+appendFileSync(${JSON.stringify(transcript)}, JSON.stringify({ type: 'user', promptSource: 'sdk', timestamp: new Date().toISOString(),
+  message: { role: 'user', content: [{ type: 'text', text: '[T3 Code: header]\\n\\n' + text }] } }) + '\\n')
+console.log('{"ok":true}')
+`,
+    { mode: 0o755 },
+  )
+  process.env.T3_STATE_DB = t3Db
+  process.env.T3_CLI = cli
+  const socketCount = delivered.length
+  const viaT3 = await call('send_message', { message: 'Line one.\nLine two.', ...quiet })
+  check(
+    /state=sent/.test(viaT3.text) && delivered.length === socketCount,
+    'a T3 thread session is sent through T3 and anchored',
+    viaT3.text,
+  )
+  const cut = await call('send_message', { message: 'Stop.', interrupt: true, ...quiet })
+  check(/Nothing was sent/.test(cut.text), 'interrupt on a T3 thread is refused, not dropped', cut.text)
+
+  // An open question: the message is its answer, sent without the relay notes.
+  append({
+    type: 'assistant',
+    message: { role: 'assistant', content: [{ type: 'tool_use', name: 'AskUserQuestion', id: 'q1',
+      input: { questions: [{ question: 'Reboot now?', header: 'r', options: [{ label: 'Yes' }, { label: 'No' }] }] } }] },
+  })
+  const answer = await call('send_message', { message: 'Yes' })
+  check(/went in as the answer/.test(answer.text) && !/state=queued/.test(answer.text), 'a message to a waiting T3 thread is reported as its answer', answer.text)
+  append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'q1', content: 'Yes' }] } })
+
+  // A send T3 is slow with is not called delivered, and a late failure is reported.
+  writeFileSync(cli, `#!${process.execPath}\nsetTimeout(() => process.exit(1), 2500)\nprocess.stdin.resume()\n`, { mode: 0o755 })
+  process.env.T3_CLI_TIMEOUT_MS = '500'
+  const slow = await call('send_message', { message: 'Slow one.', ...quiet })
+  check(/state=pending/.test(slow.text) && !/delivered/i.test(slow.text), 'a slow T3 send is pending, not delivered', slow.text)
+  await sleep(3500)
+  const after = await call('get_reply', { since: cursorOf(slow.text), wait_seconds: 5 })
+  check(/state=failed/.test(after.text), 'a late T3 failure is reported by get_reply', after.text)
 } finally {
   await client.close()
   inbox.close()
