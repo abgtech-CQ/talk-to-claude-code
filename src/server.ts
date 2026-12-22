@@ -26,6 +26,7 @@ import {
   parseJson,
   resolveProject,
   resolveThread,
+  assertOneManager,
   runCli,
   safeTitle,
   say,
@@ -805,7 +806,7 @@ export function createServer(): McpServer {
         }
 
         const idle = process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE
-          ? ' Idle managers are not listed; they can still be messaged by name.'
+          ? ' Idle managers are not listed; message one with t3_thread_send.'
           : ''
 
         // One speakable line. Unreachable sessions are a count, not a list:
@@ -915,6 +916,7 @@ export function createServer(): McpServer {
       describeClientOnce(server)
       logCall('send_message', { session, messageChars: size(message), plainQ: plain_questions !== false })
       try {
+        await assertOneManager(session)
         const target = await resolveSession(session)
         await assertWritable(target)
 
@@ -1163,6 +1165,7 @@ export function createServer(): McpServer {
       describeClientOnce(server)
       logCall('ask', { session, messageChars: size(message), timeout_seconds, progress: wantsProgress(extra as HandlerExtra) })
       try {
+        await assertOneManager(session)
         const target = await resolveSession(session)
         await assertWritable(target)
 

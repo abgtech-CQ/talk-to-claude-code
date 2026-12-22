@@ -176,6 +176,11 @@ function distance(a: string, b: string): number {
 }
 
 export async function resolveSession(ref: string): Promise<LiveSession> {
+  // "the master orchestrator" and "master thread" are said with filler words.
+  const bare = ref.replace(/^\s*the\s+|\s+thread\s*$/gi, '').trim()
+  const literal = (await listSessions()).some(s => [s.title, s.name].some(v => v?.toLowerCase() === ref.trim().toLowerCase()))
+  if (bare && bare !== ref.trim() && !literal) return resolveSession(bare)
+
   const sessions = await listSessions()
   if (sessions.length === 0) throw new Error('No live Claude Code sessions found.')
 

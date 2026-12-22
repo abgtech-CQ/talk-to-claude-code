@@ -462,6 +462,21 @@ const isIdShaped = (ref: string) => UUID.test(ref) || (/^[^:\s]+:\S+$/.test(ref)
  * is, without a database match, so ids keep working whatever happens to the
  * database.
  */
+/**
+ * Refuse a spoken manager name that two open threads answer to. Asked before a
+ * send to a session, where only the awake one would otherwise be found.
+ */
+export async function assertOneManager(ref: string): Promise<void> {
+  const key = managerKey(ref)
+  if (!key) return
+  const threads = await listThreads().catch(() => [])
+  if (threads.some(t => t.title.toLowerCase() === ref.trim().toLowerCase())) return
+  const hits = threads.filter(t => managerKey(t.title) === key)
+  if (hits.length > 1) {
+    throw new Error(`Nothing was sent: "${ref}" matches several threads: ${names(hits.map(t => t.title))}. Say which one.`)
+  }
+}
+
 export async function resolveThread(ref: string, projectId?: string): Promise<ResolvedThread> {
   const trimmed = ref.trim()
   const idShaped = isIdShaped(trimmed)
