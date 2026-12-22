@@ -219,6 +219,40 @@ try {
   ])
   check(cursorOf(c1.text) !== cursorOf(c2.text), 'simultaneous sends get distinct cursors', `${c1.text}\n${c2.text}`)
   hold = false
+
+  // A session that belongs to a T3 thread is reached through T3, not the socket.
+  const t3Db = path.join(dir, 'state.sqlite')
+  const db = new (await import('node:sqlite')).DatabaseSync(t3Db)
+  db.exec('create table orchestration_v2_projection_provider_threads (thread_id text, payload_json text)')
+  db.prepare('insert into orchestration_v2_projection_provider_threads values (?, ?)').run(
+    'mcp:boss',
+    JSON.stringify({ nativeThreadRef: { nativeId: sessionId } }),
+  )
+  db.close()
+  const cli = path.join(dir, 'fake-t3.mjs')
+  writeFileSync(
+    cli,
+    `#!${process.execPath}
+import { appendFileSync } from 'node:fs'
+let text = ''
+for await (const chunk of process.stdin) text += chunk
+appendFileSync(${JSON.stringify(transcript)}, JSON.stringify({ type: 'user', promptSource: 'sdk', timestamp: new Date().toISOString(),
+  message: { role: 'user', content: [{ type: 'text', text: '[T3 Code: header]\\n\\n' + text }] } }) + '\\n')
+console.log('{"ok":true}')
+`,
+    { mode: 0o755 },
+  )
+  process.env.T3_STATE_DB = t3Db
+  process.env.T3_CLI = cli
+  const socketCount = delivered.length
+  const viaT3 = await call('send_message', { message: 'Line one.\nLine two.', ...quiet })
+  check(
+    /state=sent/.test(viaT3.text) && delivered.length === socketCount,
+    'a T3 thread session is sent through T3 and anchored',
+    viaT3.text,
+  )
+  const cut = await call('send_message', { message: 'Stop.', interrupt: true, ...quiet })
+  check(/Nothing was sent/.test(cut.text), 'interrupt on a T3 thread is refused, not dropped', cut.text)
 } finally {
   await client.close()
   inbox.close()

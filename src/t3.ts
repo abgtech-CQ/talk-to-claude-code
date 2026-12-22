@@ -395,17 +395,20 @@ export function readMessages(threadId: string, limit: number): Promise<T3Message
 
 const normalise = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 
-/** Exact match, then a unique prefix, then a unique substring. */
+const words = (value: string) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).sort().join(' ')
+
+/** Exact match, then the same words in any order, then a unique prefix, then a unique substring. */
 function pick<T>(items: T[], ref: string, keys: (item: T) => string[]): { match?: T; candidates: T[] } {
   const wanted = normalise(ref)
   if (!wanted) return { candidates: [] }
   const tests = [
     (key: string) => key === wanted,
+    (_: string, raw: string) => words(raw) === words(ref),
     (key: string) => key.startsWith(wanted),
     (key: string) => key.includes(wanted),
   ]
   for (const test of tests) {
-    const hits = items.filter(item => keys(item).some(key => test(normalise(key))))
+    const hits = items.filter(item => keys(item).some(key => test(normalise(key), key)))
     if (hits.length === 1) return { match: hits[0], candidates: hits }
     if (hits.length > 1) return { candidates: hits }
   }

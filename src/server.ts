@@ -18,6 +18,7 @@ import { brief, errorType, logCall, size } from './log.js'
 import {
   settleThread,
   steerThread,
+  threadIdsForSession,
   stopThread,
   checkId,
   isBusy,
@@ -765,8 +766,12 @@ export function createServer(): McpServer {
         const sessions = await listSessions()
         if (sessions.length === 0) return text('No live Claude Code sessions found.')
 
-        const reachable = sessions.filter(s => s.socketPath)
-        const blocked = sessions.filter(s => !s.socketPath)
+        // Name only the sessions a send would be accepted for.
+        const allowed = await Promise.all(
+          sessions.map(s => (isReadOnly() ? true : assertWritable(s).then(() => true, () => false))),
+        )
+        const reachable = sessions.filter((s, i) => s.socketPath && allowed[i])
+        const blocked = sessions.filter(s => !reachable.includes(s))
         const mode = isReadOnly() ? ' (read-only: write tools disabled)' : ''
 
         if (detailed) {
@@ -779,8 +784,7 @@ export function createServer(): McpServer {
         if (reachable.length === 0) {
           return text(
             `No session can be messaged. ${blocked.length} are running and can still be read with ` +
-              'read_transcript, but they predate the messaging socket — restart them on Claude Code 2.1.229+ ' +
-              'to send to them.',
+              'read_transcript. A T3 Code thread can still be messaged with t3_thread_send.',
           )
         }
 
@@ -887,6 +891,7 @@ export function createServer(): McpServer {
       },
     },
     async ({ session, message, plain_questions, confirm, interrupt }) => {
+      const startedAt = Date.now()
       describeClientOnce(server)
       logCall('send_message', { session, messageChars: size(message), plainQ: plain_questions !== false })
       try {
@@ -901,11 +906,7 @@ export function createServer(): McpServer {
           message +
           (plain_questions === false ? '' : PLAIN_QUESTIONS_NOTE) +
           (doConfirm ? CONFIRM_PLAN_NOTE : '')
-        const result = await sendUserMessage(target, delivered, {
-          receipts,
-          receiptTimeoutMs: 2000,
-          interrupt: interrupt === true,
-        })
+        const result = await deliver(target, delivered, receipts, startedAt, interrupt === true)
 
         if (result.status && result.status !== 'delivered') {
           logCall('send_message.result', { sessionId: target.sessionId, status: result.status })
@@ -930,7 +931,7 @@ export function createServer(): McpServer {
             'get_reply from here: do not resend or reword this question.',
         )
       } catch (err) {
-        return failure(err)
+        return failure(withThreadHint(err))
       }
     },
   )
@@ -1120,7 +1121,7 @@ export function createServer(): McpServer {
           message +
           (plain_questions === false ? '' : PLAIN_QUESTIONS_NOTE) +
           (doConfirm ? CONFIRM_PLAN_NOTE : '')
-        const result = await sendUserMessage(target, delivered, { receipts, receiptTimeoutMs: 2000 })
+        const result = await deliver(target, delivered, receipts, startedAt)
         const label = target.label
 
         if (result.status && result.status !== 'delivered') {
@@ -1145,7 +1146,7 @@ export function createServer(): McpServer {
         logCall('ask.result', { sessionId: target.sessionId, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
         return text(renderProgress(label, progress))
       } catch (err) {
-        return failure(err)
+        return failure(withThreadHint(err))
       }
     },
   )
@@ -1277,6 +1278,42 @@ function assertT3Writable(): void {
  */
 const worktreeConfirms = new Map<string, { args: string; expires: number }>()
 const CONFIRM_TTL_MS = 5 * 60_000
+
+/**
+ * Hand a prompt to a session. A session that belongs to a T3 Code thread gets it
+ * through T3: its messaging socket accepts the write and the prompt can vanish
+ * without a receipt, so "delivered" could not be trusted. Others use the socket.
+ */
+async function deliver(
+  target: LiveSession,
+  content: string,
+  receipts: ReceiptListener,
+  startedAt: number,
+  interrupt = false,
+): Promise<{ status?: string; reason?: string }> {
+  const [threadId] = await threadIdsForSession(target.sessionId).catch(() => [])
+  if (!threadId) return sendUserMessage(target, content, { receipts, receiptTimeoutMs: 2000, interrupt })
+  if (interrupt) {
+    throw new Error(
+      `Nothing was sent: '${target.label}' is a T3 Code thread, which cannot be interrupted this way. ` +
+        'Use t3_thread_stop to stop it, then send again, or t3_thread_steer to add to what it is doing.',
+    )
+  }
+  await runCli(['thread', 'send', '--json', threadId, '-'], {
+    stdin: content,
+    timeoutMs: cliBudget(startedAt),
+    onLate: logLate('send_message', { thread: threadId }),
+  })
+  return {}
+}
+
+/** Say where to go when no running session has the name: an idle T3 thread has none. */
+function withThreadHint(err: unknown): unknown {
+  if (err instanceof Error && /No live session matches/i.test(err.message)) {
+    return new Error(`${err.message} If it is a T3 Code thread, it may just be idle: send with t3_thread_send.`)
+  }
+  return err
+}
 
 /** Run a tool body (T3 or files) with entry, result and error logging. */
 async function loggedCall(

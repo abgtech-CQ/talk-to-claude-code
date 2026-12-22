@@ -206,18 +206,25 @@ export async function findDeliveries(sessionId: string, body: string, sentAt: st
 
   const found: string[] = []
   for (const line of raw.split('\n').reverse()) {
-    if (!line.includes('"peer"')) continue
-    let entry: TranscriptEntry & { origin?: { kind?: string } }
+    if (!line.includes('"peer"') && !line.includes('"sdk"')) continue
+    let entry: TranscriptEntry & { origin?: { kind?: string }; promptSource?: string }
     try {
-      entry = JSON.parse(line) as TranscriptEntry & { origin?: { kind?: string } }
+      entry = JSON.parse(line) as TranscriptEntry & { origin?: { kind?: string }; promptSource?: string }
     } catch {
       continue
     }
-    if (entry.type !== 'user' || entry.origin?.kind !== 'peer') continue
+    // A socket message is marked as a peer's; one sent through T3 Code arrives as an SDK prompt.
+    const ours = entry.origin?.kind === 'peer' || (!entry.origin && entry.promptSource === 'sdk')
+    if (entry.type !== 'user' || !ours) continue
     if (!entry.timestamp) continue
     if (entry.timestamp < sentAt) break
     const content = entry.message?.content
-    const text = typeof content === 'string' ? content : JSON.stringify(content ?? '')
+    const text =
+      typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content.map(block => (block as { text?: string }).text ?? '').join('\n')
+          : ''
     if (text.includes(needle)) found.push(entry.timestamp)
   }
   return found.reverse()
