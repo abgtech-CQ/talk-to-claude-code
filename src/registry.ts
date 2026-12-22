@@ -181,6 +181,10 @@ export async function resolveSession(ref: string): Promise<LiveSession> {
 
   if (matches.length === 1) return matches[0]!
   if (matches.length === 0) {
+    // The same words in any order: "MML manager" is "Manager - MML".
+    const words = (value: string) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).sort().join(' ')
+    const reordered = sessions.filter(s => [s.title, s.name].some(v => v && words(v) === words(needle)))
+    if (reordered.length === 1) return reordered[0]!
     // Names arrive through speech recognition and come back misspelt —
     // "TachLyo" for "Tachyo". Ignore punctuation and case first, then forgive
     // up to two characters, but only when a single session is close enough to

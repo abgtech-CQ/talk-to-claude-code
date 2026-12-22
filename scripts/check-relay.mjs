@@ -253,6 +253,25 @@ console.log('{"ok":true}')
   )
   const cut = await call('send_message', { message: 'Stop.', interrupt: true, ...quiet })
   check(/Nothing was sent/.test(cut.text), 'interrupt on a T3 thread is refused, not dropped', cut.text)
+
+  // An open question: the message is its answer, sent without the relay notes.
+  append({
+    type: 'assistant',
+    message: { role: 'assistant', content: [{ type: 'tool_use', name: 'AskUserQuestion', id: 'q1',
+      input: { questions: [{ question: 'Reboot now?', header: 'r', options: [{ label: 'Yes' }, { label: 'No' }] }] } }] },
+  })
+  const answer = await call('send_message', { message: 'Yes' })
+  check(/went in as the answer/.test(answer.text) && !/state=queued/.test(answer.text), 'a message to a waiting T3 thread is reported as its answer', answer.text)
+  append({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'q1', content: 'Yes' }] } })
+
+  // A send T3 is slow with is not called delivered, and a late failure is reported.
+  writeFileSync(cli, `#!${process.execPath}\nsetTimeout(() => process.exit(1), 2500)\nprocess.stdin.resume()\n`, { mode: 0o755 })
+  process.env.T3_CLI_TIMEOUT_MS = '500'
+  const slow = await call('send_message', { message: 'Slow one.', ...quiet })
+  check(/state=pending/.test(slow.text) && !/delivered/i.test(slow.text), 'a slow T3 send is pending, not delivered', slow.text)
+  await sleep(3500)
+  const after = await call('get_reply', { since: cursorOf(slow.text), wait_seconds: 5 })
+  check(/state=failed/.test(after.text), 'a late T3 failure is reported by get_reply', after.text)
 } finally {
   await client.close()
   inbox.close()

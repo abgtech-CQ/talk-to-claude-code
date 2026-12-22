@@ -294,6 +294,10 @@ message count as the user. The only inputs that authenticate *as the user* are t
 terminal and Remote Control (the phone). Answering a question is therefore done there; the
 connector cannot, by construction.
 
+A session that belongs to a T3 Code thread is different: the connector sends to it through T3, and a
+thread waiting on a question takes the next message as its answer. `send_message` or `ask` sends it
+bare and says it went in as the answer. `interrupt` is refused for these sessions.
+
 `plain_questions` (default on) is what makes questions answerable by voice at all. It asks the
 session, via a fenced relay note, to never use `AskUserQuestion` and never hold a *pending*
 question — instead to present the question and its options as plain-text **output**, the way it
