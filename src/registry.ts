@@ -146,6 +146,17 @@ function normalise(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, '')
 }
 
+/**
+ * How a manager is named out loud: "the Ollie manager", "Ollie manager" and
+ * "Manager - Ollie" are one key, and so are "rare change" and "rarechange".
+ * Undefined for a name that does not say "manager".
+ */
+export function managerKey(value: string): string | undefined {
+  const words = (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => w !== 'the' && w !== 'thread')
+  if (!words.includes('manager')) return undefined
+  return words.filter(w => w !== 'manager').join('') || undefined
+}
+
 /** Levenshtein distance, capped — only used to forgive a few characters. */
 function distance(a: string, b: string): number {
   if (Math.abs(a.length - b.length) > 3) return 99
@@ -185,6 +196,9 @@ export async function resolveSession(ref: string): Promise<LiveSession> {
     const words = (value: string) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).sort().join(' ')
     const reordered = sessions.filter(s => [s.title, s.name].some(v => v && words(v) === words(needle)))
     if (reordered.length === 1) return reordered[0]!
+    const key = managerKey(needle)
+    const managers = key ? sessions.filter(s => [s.title, s.name].some(v => v && managerKey(v) === key)) : []
+    if (managers.length === 1) return managers[0]!
     // Names arrive through speech recognition and come back misspelt —
     // "TachLyo" for "Tachyo". Ignore punctuation and case first, then forgive
     // up to two characters, but only when a single session is close enough to

@@ -804,6 +804,10 @@ export function createServer(): McpServer {
           )
         }
 
+        const idle = process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE
+          ? ' Idle managers are not listed; they can still be messaged by name.'
+          : ''
+
         // One speakable line. Unreachable sessions are a count, not a list:
         // naming them costs the user seconds of speech for nothing actionable.
         const names = reachable.map(s => s.label).join(', ')
@@ -815,7 +819,7 @@ export function createServer(): McpServer {
             ? ` (${blocked.length} other${blocked.length > 1 ? 's' : ''} can be read but not messaged.)`
             : ''
         const onboard = runtime.preferencesSet ? '' : ONBOARDING
-        return text(`${reachable.length} session(s) you can drive: ${names}.${rest}${mode}${onboard}`)
+        return text(`${reachable.length} session(s) you can drive: ${names}.${rest}${idle}${mode}${onboard}`)
       } catch (err) {
         return failure(err)
       }
@@ -1701,8 +1705,10 @@ function registerT3Tools(server: McpServer): void {
           source = 'cli'
         }
         const lastReply = [...all].reverse().find(m => m.role === 'assistant' && (m.text ?? '').trim())
+        // A reply older than the newest message does not answer it.
+        const unanswered = lastReply !== undefined && all.slice(all.lastIndexOf(lastReply) + 1).some(m => m.role === 'user')
         const reply = lastReply
-          ? `Last reply: ${say(lastReply.text ?? '')}`
+          ? `${unanswered ? 'No reply to the latest message yet. The one before was' : 'Last reply'}: ${say(lastReply.text ?? '')}`
           : all.length >= 50
             ? 'No reply in its recent messages.'
             : 'No reply yet.'

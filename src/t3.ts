@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { managerKey } from './registry.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import os from 'node:os'
@@ -398,10 +399,14 @@ const normalise = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/
 const words = (value: string) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).sort().join(' ')
 
 /** Exact match, then the same words in any order, then a unique prefix, then a unique substring. */
-function pick<T>(items: T[], ref: string, keys: (item: T) => string[]): { match?: T; candidates: T[] } {
+export function pick<T>(items: T[], ref: string, keys: (item: T) => string[]): { match?: T; candidates: T[] } {
   const wanted = normalise(ref)
   if (!wanted) return { candidates: [] }
+  const spoken = managerKey(ref)
   const tests = [
+    (_: string, raw: string) => raw.toLowerCase() === ref.trim().toLowerCase(),
+    // Two threads that sound alike are both named back, never silently chosen.
+    (_: string, raw: string) => spoken !== undefined && managerKey(raw) === spoken,
     (key: string) => key === wanted,
     (_: string, raw: string) => words(raw) === words(ref),
     (key: string) => key.startsWith(wanted),
@@ -412,7 +417,9 @@ function pick<T>(items: T[], ref: string, keys: (item: T) => string[]): { match?
     if (hits.length === 1) return { match: hits[0], candidates: hits }
     if (hits.length > 1) return { candidates: hits }
   }
-  return { candidates: [] }
+  // "master thread" and "the master orchestrator" are said with filler words.
+  const bare = ref.replace(/^\s*the\s+|\s+thread\s*$/gi, '')
+  return bare !== ref && bare.trim() ? pick(items, bare, keys) : { candidates: [] }
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
