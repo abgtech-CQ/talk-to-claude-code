@@ -499,7 +499,26 @@ export async function resolveThread(ref: string, projectId?: string): Promise<Re
       `"${ref}" matches several threads: ${names(candidates.map(t => `${t.title}" in "${t.projectTitle}`))}. Say which one.`,
     )
   }
+  const managers = projectId ? [] : await managersOfProject(trimmed, threads)
+  if (managers.length === 1) {
+    const only = managers[0]!
+    return { id: checkId(only.id, 'thread id'), title: only.title, status: only.status, known: only }
+  }
+  if (managers.length > 1) {
+    throw new Error(`"${ref}" matches several threads: ${names(managers.map(t => t.title))}. Say which one.`)
+  }
   throw new Error(`No open T3 thread is called "${ref}"${projectId ? ' in that project' : ''}.`)
+}
+
+/**
+ * "Map my lot manager" when its title is "Manager - MML": the manager threads
+ * of the project whose name or folder is the rest of what was said.
+ */
+async function managersOfProject(ref: string, threads: T3Thread[]): Promise<T3Thread[]> {
+  const key = managerKey(ref)
+  if (!key) return []
+  const projects = (await listProjects()).filter(p => [p.title, path.basename(p.root)].some(n => normalise(n) === key))
+  return threads.filter(t => projects.some(p => p.id === t.projectId) && /\bmanager\b/i.test(t.title))
 }
 
 // ---------------------------------------------------------------------------

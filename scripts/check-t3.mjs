@@ -377,6 +377,8 @@ try {
     const db = new DatabaseSync(dbFile)
     const top = JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: null })
     const thread = db.prepare('insert into orchestration_v2_projection_threads values (?, ?, ?, ?, null, null, ?)')
+    db.prepare('insert into projection_projects values (?, ?, ?, null, null)').run('33333333-3333-4333-8333-333333333333', 'Map My Lot', path.join(dir, 'git', 'mapmylot'))
+    thread.run('thr-mgr', '33333333-3333-4333-8333-333333333333', 'Manager - MML', '2026-12-01T00:00:00Z', top)
     thread.run('thr-c1', '22222222-2222-4222-8222-222222222222', 'Review: PR 4', '2026-12-10T08:00:03Z', top)
     thread.run('thr-c2', '22222222-2222-4222-8222-222222222222', 'bug:triage', '2026-12-10T08:00:02Z', top)
     thread.run('thr-c3', '22222222-2222-4222-8222-222222222222', '設計レビュー', '2026-12-10T08:00:01Z', top)
@@ -394,6 +396,9 @@ ${JSON.stringify(lastCli())}`)
 
   const ambiguous = await call('t3_thread_send', { thread: 'e', message: 'hi' })
   check(ambiguous.isError && /several threads/.test(ambiguous.text), 'an ambiguous title is an error naming the candidates', ambiguous.text)
+
+  const byProject = await call('t3_thread_show', { thread: 'map my lot manager' })
+  check(!byProject.isError && /SPEAK: Manager - MML/.test(byProject.text), "a manager is found by its project's name", byProject.text)
 
   // Show, from the database: the last reply behind newer user messages, never its thinking.
   const showCalls = cliCalls().length
