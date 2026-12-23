@@ -1807,11 +1807,17 @@ function registerT3Tools(server: McpServer): void {
           case 'waiting':
             return leftAlone(name, 'is waiting on an answer from you', 'waiting', { ...extra, source: 't3' }, revokeNote)
           case 'busy':
-            return leftAlone(name, 'is still working', 'busy', { ...extra, status: result.status, source: 't3' }, revokeNote)
+            return leftAlone(name, result.why ?? 'is still working', 'busy', { ...extra, status: result.status, source: 't3' }, revokeNote)
           case 'already':
             return {
               text: `[t3 state=already_settled thread=${target.id}]\nSPEAK: ${name} is already settled.${revokeNote}`,
               state: 'already_settled',
+              extra,
+            }
+          case 'archived':
+            return {
+              text: `[t3 state=archived thread=${target.id}]\nSPEAK: ${name} is archived, so I left it as it is.${revokeNote}`,
+              state: 'archived',
               extra,
             }
           case 'pending':
@@ -1829,7 +1835,8 @@ function registerT3Tools(server: McpServer): void {
               text:
                 `[t3 state=settled thread=${target.id}]\n` +
                 `SPEAK: Settled ${name}.\n\n` +
-                `It no longer appears in t3_thread_list.${revokeNote}`,
+                `It no longer appears in t3_thread_list. To reopen it, send it a message with t3_thread_send ` +
+                `thread="${target.id}".${revokeNote}`,
               state: 'settled',
               extra,
             }

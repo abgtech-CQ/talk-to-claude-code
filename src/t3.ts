@@ -591,7 +591,7 @@ async function managersOfProject(ref: string, threads: T3Thread[]): Promise<T3Th
 //
 // The CLI (v0.1.15) has no command to settle or stop, and its `thread send`
 // has no steer option. T3's own MCP tools do them: `t3_thread_organize`
-// (action "archive") settles, `t3_thread_interrupt` stops a running turn and
+// (action "settle") settles, `t3_thread_interrupt` stops a running turn and
 // `t3_thread_send` (mode "steer") puts a message into one, on the running
 // server's `/mcp`, which the CLI itself uses for `thread send`. That endpoint takes only
 // MCP client credentials. One minted with `auth session issue --subject
@@ -607,13 +607,15 @@ const REDIRECT_URI = 'http://127.0.0.1/talk-to-claude-code/callback'
 /** The OAuth client registered with each T3 server, by origin. A public client id, not a credential. */
 const clientIds = new Map<string, string>()
 
-export type SettleOutcome = 'settled' | 'pending' | 'busy' | 'waiting' | 'already'
+export type SettleOutcome = 'settled' | 'pending' | 'busy' | 'waiting' | 'already' | 'archived'
 
 export interface SettleResult {
   outcome: SettleOutcome
   /** The title T3 gave, when it was read. */
   title?: string
   status?: string
+  /** What keeps a busy thread from being settled, when T3 refused and said. */
+  why?: string
   /** Set when the credential could not be revoked. */
   revokeError?: string
 }
@@ -624,6 +626,7 @@ interface LiveThread {
   activeRunId?: string | null
   pendingRequestCount?: number
   archived?: boolean
+  settled?: boolean
 }
 
 function t3Message(body: string): string {
@@ -876,6 +879,19 @@ const titleOf = (thread: LiveThread) => (typeof thread.title === 'string' && thr
 const hasRun = (thread: LiveThread) => Boolean(thread.activeRunId) || isBusy(thread.status) || thread.status === 'starting'
 
 /**
+ * T3's own refusals to settle, which it words as "Thread <id> <reason>": the
+ * reason is matched so the id is never read out.
+ */
+function settleRefusal(err: unknown): Pick<SettleResult, 'outcome' | 'why'> | undefined {
+  if (!(err instanceof T3Refusal)) return undefined
+  if (/is waiting on an approval or question/.test(err.message)) return { outcome: 'waiting' }
+  if (/is still running\. Stop it/.test(err.message)) return { outcome: 'busy' }
+  if (/has a queued message/.test(err.message)) return { outcome: 'busy', why: 'has a queued message' }
+  if (/is still running background/.test(err.message)) return { outcome: 'busy', why: 'is still running background work' }
+  return undefined
+}
+
+/**
  * Settle one thread in T3, unless T3 says it is working or waiting on the
  * user. Its live state is read on the same connection just before settling:
  * T3 has no conditional form of the organize call, so that gap is the only window.
@@ -897,15 +913,23 @@ export async function settleThread(
     if (!thread) throw new Error("T3 did not report the thread's state, so nothing was settled.")
     const title = titleOf(thread)
     if (thread.archived) {
-      result = { outcome: 'already', title }
+      result = { outcome: 'archived', title }
     } else if ((thread.pendingRequestCount ?? 0) > 0) {
       result = { outcome: 'waiting', title }
     } else if (hasRun(thread)) {
       result = { outcome: 'busy', title, status: thread.status }
+    } else if (thread.settled) {
+      result = { outcome: 'already', title }
     } else {
-      const settling = callT3(t3.client, 't3_thread_organize', { threadId, action: 'archive' }, DETACHED_LIMIT_MS)
-      detached = (await withinBudget(settling, t3, outcome => options.onLate(outcome))).late
-      result = { outcome: detached ? 'pending' : 'settled', title }
+      const settling = callT3(t3.client, 't3_thread_organize', { threadId, action: 'settle' }, DETACHED_LIMIT_MS)
+      try {
+        detached = (await withinBudget(settling, t3, outcome => options.onLate(outcome))).late
+        result = { outcome: detached ? 'pending' : 'settled', title }
+      } catch (err) {
+        const refusal = settleRefusal(err)
+        if (!refusal) throw err
+        result = { ...refusal, title }
+      }
     }
   } finally {
     if (!detached) {
