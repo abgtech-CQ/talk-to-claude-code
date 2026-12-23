@@ -380,6 +380,21 @@ export interface T3Message {
  * The last `limit` messages of a thread, oldest first, as the thread shows
  * them: the user's messages and the agent's replies, without its thinking.
  */
+/** Why the thread's latest run failed, when T3 recorded it. */
+export async function readRunError(threadId: string): Promise<string | undefined> {
+  return withDb(query => {
+    const rows = query(
+      "select json_extract(payload_json, '$.failure.message') as message from orchestration_v2_projection_turn_items " +
+        "where thread_id = ? and json_extract(payload_json, '$.type') = 'error' and json_extract(payload_json, '$.runId') = " +
+        '(select run_id from orchestration_v2_projection_runs where thread_id = ? order by ordinal desc limit 1) ' +
+        'order by rowid desc limit 1',
+      threadId,
+      threadId,
+    )
+    return typeof rows[0]?.message === 'string' ? rows[0].message : undefined
+  }).catch(() => undefined)
+}
+
 export function readMessages(threadId: string, limit: number): Promise<T3Message[]> {
   return withDb(query =>
     query(
