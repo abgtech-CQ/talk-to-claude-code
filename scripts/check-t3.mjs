@@ -397,6 +397,16 @@ ${JSON.stringify(lastCli())}`)
   const ambiguous = await call('t3_thread_send', { thread: 'e', message: 'hi' })
   check(ambiguous.isError && /several threads/.test(ambiguous.text), 'an ambiguous title is an error naming the candidates', ambiguous.text)
 
+  {
+    const db = new DatabaseSync(dbFile)
+    db.exec('create table orchestration_v2_projection_turn_items (thread_id text, payload_json text)')
+    db.prepare("insert into orchestration_v2_projection_runs values ('rf', 'thr-c1', 9, 'failed')").run()
+    db.prepare('insert into orchestration_v2_projection_turn_items values (?, ?)').run('thr-c1',
+      JSON.stringify({ type: 'error', runId: 'rf', failure: { message: 'No conversation to resume. Send the message again.' } }))
+    db.close()
+  }
+  const failedShow = await call('t3_thread_show', { thread: 'Review: PR 4' })
+  check(/SPEAK: Review: PR 4 failed[^\n]*No conversation to resume\. Send the message again\./.test(failedShow.text), 'a failed thread says why and to send again', failedShow.text)
   const byProject = await call('t3_thread_show', { thread: 'map my lot manager' })
   check(!byProject.isError && /SPEAK: Manager - MML/.test(byProject.text), "a manager is found by its project's name", byProject.text)
   const listFile = path.join(dir, 'managers.txt')

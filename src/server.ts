@@ -33,6 +33,7 @@ import {
   statusWord,
   cliWaitCap,
   readMessages,
+  readRunError,
   type LateOutcome,
 } from './t3.js'
 import { listFiles, readFile, ROOT_LABEL, searchFiles } from './files.js'
@@ -1715,6 +1716,14 @@ function registerT3Tools(server: McpServer): void {
           : all.length >= 50
             ? 'No reply in its recent messages.'
             : 'No reply yet.'
+        // "Failed" alone sounds as if a reply may still come.
+        let failed: string | undefined
+        if (rawStatus === 'failed') {
+          const reason = await readRunError(target.id)
+          failed =
+            `${name} failed${unanswered ? ' and did not deal with your latest message' : ''}. ` +
+            (reason ? say(reason) : 'Send it again if you still want it done.')
+        }
         const shown = all
           .slice(-(messages ?? 3))
           .map(m => {
@@ -1724,7 +1733,7 @@ function registerT3Tools(server: McpServer): void {
         return {
           text:
             `[t3 state=shown status=${rawStatus ?? 'idle'} thread=${target.id}]\n` +
-            `SPEAK: ${name} ${status === 'needs an answer' ? 'needs an answer' : `is ${status}`}. ${reply}\n\n` +
+            `SPEAK: ${failed ?? `${name} ${status === 'needs an answer' ? 'needs an answer' : `is ${status}`}. ${reply}`}\n\n` +
             (shown.length > 0 ? `Recent messages (for you, not to read aloud):\n${shown.join('\n\n')}` : 'No messages yet.'),
           state: 'shown',
           extra: { thread: target.id, status: rawStatus, source },
