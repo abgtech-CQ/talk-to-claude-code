@@ -136,7 +136,8 @@ const live = new Map([
   ['thr-c2', { title: 'bug:triage', status: 'completed', activeRunId: null, pendingRequestCount: 1, archived: false }],
   ['thr-c3', { title: '設計レビュー', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
   ['thr-d1', { title: 'Tidy docs', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false }],
-  ['mcp:old', { title: 'Old settled one', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: true }],
+  ['mcp:old', { title: 'Old settled one', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false, settled: true }],
+  ['mcp:gone', { title: 'Archived one', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: true }],
 ])
 const t3 = { issued: [], revoked: [], organize: [], interrupt: [], send: [], held: [], challenges: new Map(), codes: new Map() }
 const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js')
@@ -155,11 +156,12 @@ const fakeMcp = () => {
     const delay = Number(process.env.T3_FAKE_SETTLE_DELAY_MS || 0)
     if (delay) await new Promise(resolve => setTimeout(resolve, delay))
     const thread = live.get(threadId)
-    if (thread?.archived) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ _tag: 'OrchestratorMcpFailure', code: 'orchestration_error', message: `Thread ${threadId} is already archived.` }) }] }
-    thread.archived = true
-    {
+    const refusal = process.env.T3_FAKE_SETTLE_REFUSAL
+    if (refusal) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ _tag: 'OrchestratorMcpFailure', code: 'orchestration_error', message: `Thread ${threadId} ${refusal}` }) }] }
+    if (action === 'settle') {
+      thread.settled = true
       const db = new DatabaseSync(dbFile)
-      db.prepare('update orchestration_v2_projection_threads set archived_at = ? where thread_id = ?').run(new Date().toISOString(), threadId)
+      db.prepare("update orchestration_v2_projection_threads set payload_json = json_set(payload_json, '$.settledAt', ?) where thread_id = ?").run(new Date().toISOString(), threadId)
       db.close()
     }
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: { sequence: t3.organize.length } }
@@ -695,7 +697,7 @@ ${JSON.stringify(lastCli())}`)
   const settled = await call('t3_thread_settle', { thread: 'release notes' })
   check(!settled.isError && /state=settled thread=thr-a2/.test(settled.text) && /SPEAK: Settled Write release notes\.$/m.test(settled.text),
     'settle by name settles and confirms', settled.text)
-  check(JSON.stringify(t3.organize) === JSON.stringify([{ threadId: 'thr-a2', action: 'archive' }]), 'settle calls organize once with the id and "archive"', JSON.stringify(t3.organize))
+  check(JSON.stringify(t3.organize) === JSON.stringify([{ threadId: 'thr-a2', action: 'settle' }]), 'settle calls organize once with the id and "settle"', JSON.stringify(t3.organize))
   check(JSON.stringify(lastCli()?.args.slice(0, 3)) === JSON.stringify(['auth', 'session', 'issue']) && lastCli()?.args.includes('2m'),
     'the approving session comes from the CLI with a 2 minute life', JSON.stringify(lastCli()?.args))
   check(t3.issued.length === 1 && t3.revoked.includes(t3.issued[0]), 'the settle credential is revoked after the call', JSON.stringify(t3))
@@ -704,13 +706,32 @@ ${JSON.stringify(lastCli())}`)
 
   // Live state wins over the database: busy, waiting, already settled.
   const liveBusy = await call('t3_thread_settle', { thread: 'Review: PR 4' })
-  check(/state=busy/.test(liveBusy.text) && !t3.organize.some(o => o.threadId === 'thr-c1') && !live.get('thr-c1').archived,
+  check(/state=busy/.test(liveBusy.text) && !t3.organize.some(o => o.threadId === 'thr-c1') && !live.get('thr-c1').settled,
     'settle refuses a thread T3 says has a run going, and does not settle it', liveBusy.text)
   const liveWaiting = await call('t3_thread_settle', { thread: 'bug:triage' })
   check(/state=waiting/.test(liveWaiting.text) && !t3.organize.some(o => o.threadId === 'thr-c2'), 'settle refuses a thread T3 says has a pending question', liveWaiting.text)
   const already = await call('t3_thread_settle', { thread: 'mcp:old' })
   check(/state=already_settled/.test(already.text) && /already settled/.test(speakOf(already.text)) && !t3.organize.some(o => o.threadId === 'mcp:old'),
     'an already settled thread is reported, not settled again', already.text)
+  const gone = await call('t3_thread_settle', { thread: 'mcp:gone' })
+  check(/state=archived/.test(gone.text) && /is archived/.test(speakOf(gone.text)) && !t3.organize.some(o => o.threadId === 'mcp:gone'),
+    'an archived thread is reported and left as it is', gone.text)
+  // T3's own refusal is said plainly, without the thread id.
+  live.set('mcp:held', { title: 'Held thread', status: 'completed', activeRunId: null, pendingRequestCount: 0, archived: false })
+  const organized = t3.organize.length
+  for (const [reason, state, said] of [
+    ['is waiting on an approval or question. Answer it before settling.', 'waiting', 'is waiting on an answer from you'],
+    ['is still running. Stop it before settling.', 'busy', 'is still working'],
+    ['has a queued message. Send it or remove it from the queue before settling.', 'busy', 'has a queued message'],
+    ['is still running background agents or commands, and settling would end them.', 'busy', 'is still running background work'],
+  ]) {
+    process.env.T3_FAKE_SETTLE_REFUSAL = reason
+    const refused = await call('t3_thread_settle', { thread: 'mcp:held' })
+    check(!refused.isError && refused.text.includes(`state=${state}`) && speakOf(refused.text).includes(`${said}, so I left it`) && !/mcp:held/.test(speakOf(refused.text)) && t3.revoked.includes(t3.issued.at(-1)),
+      `T3 refusing to settle (${said}) is said plainly`, refused.text)
+  }
+  delete process.env.T3_FAKE_SETTLE_REFUSAL
+  t3.organize.splice(organized)
   check(t3.issued.every(tok => t3.revoked.includes(tok)), 'every credential is revoked, refused calls included', JSON.stringify(t3))
 
   // A revoke that fails is reported and logged, and the settle still stands.
@@ -734,7 +755,7 @@ ${JSON.stringify(lastCli())}`)
   process.env.T3_FAKE_NO_THREAD = '1'
   const noRecord = await call('t3_thread_settle', { thread: 'Review: PR 4' }).catch(e => ({ text: String(e), isError: true }))
   delete process.env.T3_FAKE_NO_THREAD
-  check(noRecord.isError && /did not report the thread's state/.test(noRecord.text) && !t3.organize.some(o => o.threadId === 'thr-c1') && !live.get('thr-c1').archived,
+  check(noRecord.isError && /did not report the thread's state/.test(noRecord.text) && !t3.organize.some(o => o.threadId === 'thr-c1') && !live.get('thr-c1').settled,
     'a missing thread record settles nothing', noRecord.text)
 
   // A slow settle returns pending at the cap and still lands.
@@ -752,7 +773,7 @@ ${JSON.stringify(lastCli())}`)
     settleLate = readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).find(e => e.tool === 't3_thread_settle.late')
   }
   await new Promise(resolve => setTimeout(resolve, 300))
-  check(settleLate?.ok === true && live.get('thr-c3').archived && t3.revoked.includes(t3.issued.at(-1)),
+  check(settleLate?.ok === true && live.get('thr-c3').settled && t3.revoked.includes(t3.issued.at(-1)),
     'the slow settle was not cut off, its outcome is logged late, and its credential is revoked after', JSON.stringify(settleLate))
   check(!readFileSync(logFile, 'utf8').includes('mcp-token-') && !readFileSync(logFile, 'utf8').includes('approver-token'), 'no token is ever logged')
 

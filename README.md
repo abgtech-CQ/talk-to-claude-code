@@ -441,7 +441,9 @@ projects match by title or folder name, threads by title, and ids work too.
 - `t3_thread_settle` settles a thread once its job is done, so it leaves the list. The assistant is told to use it only
   after `t3_thread_show` shows the thread's job is done. It refuses a thread that is working,
   queued or waiting on an answer, and changes nothing then: first from the database, then from
-  T3's live state, read just before settling.
+  T3's live state, read just before settling. T3 also refuses a thread with a queued message or
+  background work, and the result says so. This is T3's own settle, not archive: scheduled tasks are
+  left as they are, and a message sent to the thread by its id reopens it.
 - `t3_thread_stop` stops a thread's running turn through T3's `t3_thread_interrupt`. The assistant
   is told to use it only when the user asks to stop a thread. A thread whose last run has ended
   (from the database) or that T3 shows idle or settled is left alone: `state=idle`, nothing to
@@ -462,13 +464,13 @@ send, steer, settle and stop.
 
 Settling has no T3 CLI command, so it goes through T3's own MCP endpoint (`/mcp` on the running
 server, the endpoint the CLI itself uses for `thread send`) and calls T3's `t3_thread_organize`
-tool with `action: "archive"`. That endpoint needs an MCP client credential with full access,
+tool with `action: "settle"`. That endpoint needs an MCP client credential with full access,
 because T3 refuses an approval-required one on a full-access thread. Each settle gets one:
 `t3 auth session issue --ttl 2m` gives a two-minute owner session, which approves a full-access
 client through T3's OAuth flow for MCP clients (`/oauth/mcp/*`). The credential is revoked as soon
 as the settle finishes (T3 would otherwise keep it for 30 days). A revoke that fails twice is
 always logged as `t3_thread_settle.revoke_failed`. It is also named in the result when the call
-ends with a state (settled, already settled, busy or waiting), but not when the settle was still
+ends with a state (settled, already settled, archived, busy or waiting), but not when the settle was still
 pending or the call failed with an error. A settle still running at the ceiling returns
 `state=pending` and is logged as `t3_thread_settle.late`. These OAuth payloads are T3 internals
 (checked against T3 0.1.15), so check settling after a T3 upgrade.
