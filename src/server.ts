@@ -34,6 +34,9 @@ import {
   cliWaitCap,
   readMessages,
   readRunError,
+  type T3Message,
+  isWrittenReply,
+  workedSinceReply,
   type LateOutcome,
 } from './t3.js'
 import { listFiles, readFile, ROOT_LABEL, searchFiles } from './files.js'
@@ -1708,10 +1711,15 @@ function registerT3Tools(server: McpServer): void {
           all = Array.isArray(out.messages) ? out.messages : []
           source = 'cli'
         }
-        const lastReply = [...all].reverse().find(m => m.role === 'assistant' && (m.text ?? '').trim())
+        const lastReply = [...all].reverse().find(isWrittenReply)
         // A reply older than the newest message does not answer it.
         const unanswered = lastReply !== undefined && all.slice(all.lastIndexOf(lastReply) + 1).some(m => m.role === 'user')
-        const reply = lastReply
+        const stale = source === 'db' && (await workedSinceReply(target.id, all as T3Message[]))
+        const reply = stale
+          ? status === 'done'
+            ? 'It finished without a written reply.'
+            : 'No reply to the latest message yet.'
+          : lastReply
           ? `${unanswered ? 'No reply to the latest message yet. The one before was' : 'Last reply'}: ${say(lastReply.text ?? '')}`
           : all.length >= 50
             ? 'No reply in its recent messages.'
