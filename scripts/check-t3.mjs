@@ -92,7 +92,7 @@ if (process.platform === 'win32') {
     create table projection_projects (project_id text, title text, workspace_root text, deleted_at text, archived_at text);
     create table orchestration_v2_projection_threads (thread_id text, project_id text, title text, updated_at text,
       archived_at text, deleted_at text, payload_json text);
-    create table orchestration_v2_projection_runs (run_id text, thread_id text, ordinal integer, status text);
+    create table orchestration_v2_projection_runs (run_id text, thread_id text, ordinal integer, status text, requested_at text);
     create table orchestration_v2_projection_runtime_requests (runtime_request_id text, thread_id text, status text);
     create table orchestration_v2_projection_messages (message_id text, thread_id text, role text, created_at text,
       payload_json text);
@@ -110,7 +110,7 @@ if (process.platform === 'win32') {
   thread.run('thr-sub', '22222222-2222-4222-8222-222222222222', 'A subagent', '2026-12-10T10:00:04Z',
     JSON.stringify({ lineage: { relationshipToParent: 'delegate' }, settledAt: null }))
   db.prepare("insert into orchestration_v2_projection_threads values ('thr-gone', '11111111-1111-4111-8111-111111111111', 'Old settled work', '2026-12-10T10:00:05Z', '2026-12-10T10:00:06Z', null, ?)").run(top)
-  const run = db.prepare('insert into orchestration_v2_projection_runs values (?, ?, ?, ?)')
+  const run = db.prepare('insert into orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) values (?, ?, ?, ?)')
   run.run('r1', 'thr-a1', 1, 'completed')
   run.run('r2', 'thr-a1', 2, 'running')
   run.run('r3', 'thr-a2', 1, 'completed')
@@ -400,7 +400,7 @@ ${JSON.stringify(lastCli())}`)
   {
     const db = new DatabaseSync(dbFile)
     db.exec('create table orchestration_v2_projection_turn_items (thread_id text, payload_json text)')
-    db.prepare("insert into orchestration_v2_projection_runs values ('rf', 'thr-c1', 9, 'failed')").run()
+    db.prepare("insert into orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) values ('rf', 'thr-c1', 9, 'failed')").run()
     db.prepare('insert into orchestration_v2_projection_turn_items values (?, ?)').run('thr-c1',
       JSON.stringify({ type: 'error', runId: 'rf', failure: { message: 'No conversation to resume. Send the message again.' } }))
     db.close()
@@ -427,6 +427,20 @@ ${JSON.stringify(lastCli())}`)
   check(!/Thinking about/.test(shown.text), 'show leaves the thinking out', shown.text)
   check(/\[user\] thanks/.test(shown.text) && /\[user\] one more thing/.test(shown.text) && !/\[assistant\]/.test(shown.text), 'show lists only the requested number of recent messages', shown.text)
   check(cliCalls().length === showCalls, 'show of a thread the database knows makes no CLI call')
+
+  // A turn that completed with no words in it leaves the older reply out of date.
+  {
+    const db = new DatabaseSync(process.env.T3_STATE_DB)
+    const id = db.prepare('select thread_id from orchestration_v2_projection_threads where thread_id = ?').get(shown.text.match(/thread=(\S+)\]/)[1]).thread_id
+    db.prepare("insert into orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json) values ('old', ?, 'assistant', '2000-01-01T00:00:00.000Z', ?)")
+      .run(id, JSON.stringify({ id: 'old', text: 'You have hit your weekly limit.' }))
+    db.prepare("insert into orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json) values ('dot', ?, 'assistant', '2000-01-02T00:00:01.000Z', ?)")
+      .run(id, JSON.stringify({ id: 'dot', text: '.' }))
+    db.prepare("insert into orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at) values ('silent', ?, 99, 'completed', '2000-01-02T00:00:00.000Z')").run(id)
+    db.close()
+    const stale = await call('t3_thread_show', { thread: 'release notes' })
+    check(!/SPEAK:[^\n]*weekly limit/.test(stale.text) && /SPEAK:[^\n]*(finished without a written reply|No reply to the latest message yet)/.test(stale.text), 'a reply from before a silent turn is not read out', stale.text)
+  }
   const quiet = await call('t3_thread_show', { thread: 'Redesign homepage' })
   check(/SPEAK: Redesign homepage needs an answer\. No reply yet\./.test(quiet.text), 'show reports a pending question and no reply yet', quiet.text)
 
@@ -639,7 +653,7 @@ ${JSON.stringify(lastCli())}`)
     const db = new DatabaseSync(dbFile)
     db.prepare('insert into orchestration_v2_projection_threads values (?, ?, ?, ?, null, null, ?)').run('thr-over', '11111111-1111-4111-8111-111111111111',
       'Paint the fence', '2026-12-10T10:00:00Z', JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: null }))
-    const run = db.prepare('insert into orchestration_v2_projection_runs values (?, ?, ?, ?)')
+    const run = db.prepare('insert into orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) values (?, ?, ?, ?)')
     run.run('o1', 'thr-over', 1, 'running')
     run.run('o2', 'thr-over', 2, 'cancelled')
     liveThread('thr-over', 'Paint the fence', { activeRunId: 'o1' })

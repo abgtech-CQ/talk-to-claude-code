@@ -374,12 +374,31 @@ export async function threadById(id: string): Promise<T3Thread | undefined> {
 export interface T3Message {
   role: string
   text: string
+  at?: string
 }
 
 /**
- * The last `limit` messages of a thread, oldest first, as the thread shows
- * them: the user's messages and the agent's replies, without its thinking.
+ * Whether a run has completed since the thread last wrote anything readable.
+ * Its last written reply is then old news, such as a long-past limit notice.
  */
+export async function workedSinceReply(threadId: string, replies: T3Message[]): Promise<boolean> {
+  const last = [...replies].reverse().find(isWrittenReply)
+  if (!last?.at) return false
+  return withDb(
+    query =>
+      query(
+        'select 1 from orchestration_v2_projection_runs ' +
+          "where thread_id = ? and status = 'completed' and requested_at > ? limit 1",
+        threadId,
+        last.at as string,
+      ).length > 0,
+  ).catch(() => false)
+}
+
+/** An agent message with words in it: a turn that ends in a lone full stop has not replied. */
+export const isWrittenReply = (message: { role?: string; text?: string }) =>
+  message.role === 'assistant' && /[\p{L}\p{N}]/u.test(message.text ?? '')
+
 /** Why the thread's latest run failed, when T3 recorded it. */
 export async function readRunError(threadId: string): Promise<string | undefined> {
   return withDb(query => {
@@ -395,10 +414,14 @@ export async function readRunError(threadId: string): Promise<string | undefined
   }).catch(() => undefined)
 }
 
+/**
+ * The last `limit` messages of a thread, oldest first, as the thread shows
+ * them: the user's messages and the agent's replies, without its thinking.
+ */
 export function readMessages(threadId: string, limit: number): Promise<T3Message[]> {
   return withDb(query =>
     query(
-      'select role, payload_json as payload from orchestration_v2_projection_messages ' +
+      'select role, created_at as at, payload_json as payload from orchestration_v2_projection_messages ' +
         "where thread_id = ? and instr(coalesce(json_extract(payload_json, '$.id'), ''), '%3Athinking%3A') = 0 " +
         'order by created_at desc limit ?',
       threadId,
@@ -412,7 +435,7 @@ export function readMessages(threadId: string, limit: number): Promise<T3Message
         } catch {
           // A payload this relay cannot read is skipped, not guessed at.
         }
-        return { role: String(row.role ?? ''), text }
+        return { role: String(row.role ?? ''), text, at: String(row.at ?? '') }
       })
       .filter(message => message.text.trim().length > 0)
       .reverse(),
