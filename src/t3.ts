@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { asSaid, managerKey } from './registry.js'
+import { asSaid, managerKey, managerReference, managerMatches, managerName, managerHint } from './registry.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import os from 'node:os'
@@ -524,11 +524,13 @@ const words = (value: string) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?
 export function pick<T>(items: T[], ref: string, keys: (item: T) => string[]): { match?: T; candidates: T[] } {
   const wanted = normalise(ref)
   if (!wanted) return { candidates: [] }
-  const spoken = managerKey(ref)
+  const spoken = managerReference(ref)
   const tests = [
     (_: string, raw: string) => raw.toLowerCase() === ref.trim().toLowerCase(),
     // Two threads that sound alike are both named back, never silently chosen.
-    (_: string, raw: string) => spoken !== undefined && managerKey(raw) === spoken,
+    (_: string, raw: string) => spoken !== undefined && managerMatches(spoken, managerKey(raw)),
+  ]
+  if (!spoken) tests.push(
     (key: string) => key === wanted,
     (key: string) => asSaid(key) === asSaid(wanted),
     (_: string, raw: string) => words(raw) === words(ref),
@@ -537,7 +539,7 @@ export function pick<T>(items: T[], ref: string, keys: (item: T) => string[]): {
     (key: string) => asSaid(key).startsWith(asSaid(wanted)),
     (key: string) => key.includes(wanted),
     (key: string) => asSaid(key).includes(asSaid(wanted)),
-  ]
+  )
   for (const test of tests) {
     const hits = items.filter(item => keys(item).some(key => test(normalise(key), key)))
     if (hits.length === 1) return { match: hits[0], candidates: hits }
@@ -561,7 +563,11 @@ export async function resolveProject(ref: string): Promise<T3Project> {
     const byId = projects.find(p => p.id.toLowerCase() === ref.toLowerCase())
     if (byId) return byId
   }
-  const { match, candidates } = pick(projects, ref, p => [p.title, path.basename(p.root)])
+  const { match, candidates } = pick(projects, ref, p => {
+    const keys = [p.title, path.basename(p.root)]
+    if (keys.some(n => managerName(n) === 'ollie')) keys.push('Olly')
+    return keys
+  })
   if (match) return match
   if (candidates.length > 1) {
     throw new Error(`"${ref}" matches several projects: ${names(candidates.map(p => p.title))}. Say which one.`)
@@ -593,11 +599,10 @@ const isIdShaped = (ref: string) => UUID.test(ref) || (/^[^:\s]+:\S+$/.test(ref)
  * send to a session, where only the awake one would otherwise be found.
  */
 export async function assertOneManager(ref: string): Promise<void> {
-  const key = managerKey(ref)
+  const key = managerReference(ref)
   if (!key) return
-  const threads = await listThreads().catch(() => [])
-  if (threads.some(t => t.title.toLowerCase() === ref.trim().toLowerCase())) return
-  const hits = threads.filter(t => managerKey(t.title) === key)
+  const threads = await listThreads()
+  const hits = await managerCandidates(ref, threads)
   if (hits.length > 1) {
     throw new Error(`Nothing was sent: "${ref}" matches several threads: ${names(hits.map(t => t.title))}. Say which one.`)
   }
@@ -618,34 +623,26 @@ export async function resolveThread(ref: string, projectId?: string): Promise<Re
     const known = await threadById(id)
     return { id, title: known?.title || 'the thread', status: known?.status, known }
   }
-  const { match, candidates } = pick(threads, trimmed, t => [t.title])
+  const key = managerReference(trimmed)
+  const candidates = key ? await managerCandidates(trimmed, threads) : pick(threads, trimmed, t => [t.title]).candidates
+  const match = candidates.length === 1 ? candidates[0] : undefined
   if (match) return { id: checkId(match.id, 'thread id'), title: match.title, status: match.status, known: match }
   if (candidates.length > 1) {
     throw new Error(
       `"${ref}" matches several threads: ${names(candidates.map(t => `${t.title}" in "${t.projectTitle}`))}. Say which one.`,
     )
   }
-  const managers = projectId ? [] : await managersOfProject(trimmed, threads)
-  if (managers.length === 1) {
-    const only = managers[0]!
-    return { id: checkId(only.id, 'thread id'), title: only.title, status: only.status, known: only }
-  }
-  if (managers.length > 1) {
-    throw new Error(`"${ref}" matches several threads: ${names(managers.map(t => t.title))}. Say which one.`)
-  }
-  throw new Error(`No open T3 thread is called "${ref}"${projectId ? ' in that project' : ''}.`)
+  const hint = key ? managerHint(key, threads.map(t => t.title)) : ''
+  throw new Error(`No open T3 thread is called "${ref}"${projectId ? ' in that project' : ''}.${hint}`)
 }
 
-/**
- * "Map my lot manager" when its title is "Manager - MML": the manager threads
- * of the project whose name or folder is the rest of what was said. The listed
- * managers count whatever they are titled; without one, a title saying so does.
- */
-async function managersOfProject(ref: string, threads: T3Thread[]): Promise<T3Thread[]> {
-  const key = managerKey(ref)
-  if (!key) return []
-  const projects = (await listProjects()).filter(p => [p.title, path.basename(p.root)].some(n => asSaid(normalise(n)) === key))
-  const inProject = threads.filter(t => projects.some(p => p.id === t.projectId))
+async function managerCandidates(ref: string, threads: T3Thread[]): Promise<T3Thread[]> {
+  const literal = threads.filter(t => t.title.toLowerCase() === ref.trim().toLowerCase())
+  if (literal.length) return literal
+  const key = managerReference(ref)!
+  const hits = threads.filter(t => managerMatches(key, managerKey(t.title)))
+  const projects = (await listProjects()).filter(p =>
+    [p.title, path.basename(p.root)].some(n => managerMatches(key, managerName(n))))
   const file = process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE
   let ids = new Set<string>()
   try {
@@ -653,8 +650,12 @@ async function managersOfProject(ref: string, threads: T3Thread[]): Promise<T3Th
   } catch {
     // No list to go by: titles decide.
   }
-  const listed = inProject.filter(t => ids.has(t.id))
-  return listed.length > 0 ? listed : inProject.filter(t => /\bmanager\b/i.test(t.title))
+  for (const project of projects) {
+    const inProject = threads.filter(t => t.projectId === project.id)
+    const listed = inProject.filter(t => ids.has(t.id))
+    hits.push(...(listed.length ? listed : inProject.filter(t => /\bmanager\b/i.test(t.title))))
+  }
+  return [...new Set(hits)]
 }
 
 // ---------------------------------------------------------------------------
