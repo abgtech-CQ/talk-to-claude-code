@@ -372,6 +372,7 @@ export async function threadById(id: string): Promise<T3Thread | undefined> {
 }
 
 export interface T3Message {
+  rowId?: number
   role: string
   text: string
   at?: string
@@ -422,9 +423,9 @@ export async function readRunError(threadId: string): Promise<string | undefined
 export function readMessages(threadId: string, limit: number): Promise<T3Message[]> {
   return withDb(query =>
     query(
-      'select role, created_at as at, payload_json as payload from orchestration_v2_projection_messages ' +
+      'select rowid as rowId, role, created_at as at, payload_json as payload from orchestration_v2_projection_messages ' +
         "where thread_id = ? and instr(coalesce(json_extract(payload_json, '$.id'), ''), '%3Athinking%3A') = 0 " +
-        'order by created_at desc limit ?',
+        'order by created_at desc, rowid desc limit ?',
       threadId,
       limit,
     )
@@ -438,24 +439,34 @@ export function readMessages(threadId: string, limit: number): Promise<T3Message
         } catch {
           // A payload this relay cannot read is skipped, not guessed at.
         }
-        return { role: String(row.role ?? ''), text, at: String(row.at ?? ''), ...(runId ? { runId } : {}) }
+        return { rowId: Number(row.rowId), role: String(row.role ?? ''), text, at: String(row.at ?? ''), ...(runId ? { runId } : {}) }
       })
       .filter(message => message.text.trim().length > 0)
       .reverse(),
   )
 }
 
-/** Every written reply of one turn, however many there are. */
-export function readRunReplies(threadId: string, runId: string): Promise<T3Message[]> {
+/** A steer can start another answer in the same run, even outside the recent window. */
+export function readRunReplies(threadId: string, runId: string, last: T3Message): Promise<T3Message[]> {
   return withDb(query =>
     query(
-      "select json_extract(payload_json, '$.text') as text from orchestration_v2_projection_messages " +
-        "where thread_id = ? and role = 'assistant' and json_extract(payload_json, '$.runId') = ? " +
-        "and instr(coalesce(json_extract(payload_json, '$.id'), ''), '%3Athinking%3A') = 0 order by created_at",
-      threadId,
-      runId,
+      `select rowid as rowId, json_extract(payload_json, '$.text') as text
+       from orchestration_v2_projection_messages
+       where thread_id = ? and role = 'assistant' and json_extract(payload_json, '$.runId') = ?
+         and instr(coalesce(json_extract(payload_json, '$.id'), ''), '%3Athinking%3A') = 0
+         and (created_at, rowid) <= (?, ?)
+         and (created_at, rowid) > (
+           select boundary, sequence from (
+             select created_at as boundary, rowid as sequence
+             from orchestration_v2_projection_messages
+             where thread_id = ? and role = 'user' and (created_at, rowid) < (?, ?)
+             union all select '', 0
+           ) order by boundary desc, sequence desc limit 1
+         )
+       order by created_at, rowid`,
+      threadId, runId, last.at!, last.rowId!, threadId, last.at!, last.rowId!,
     )
-      .map(row => ({ role: 'assistant', text: String(row.text ?? ''), runId }))
+      .map(row => ({ rowId: Number(row.rowId), role: 'assistant', text: String(row.text ?? ''), runId }))
       .filter(isWrittenReply),
   )
 }

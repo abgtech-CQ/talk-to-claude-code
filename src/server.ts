@@ -1861,12 +1861,20 @@ function registerT3Tools(server: McpServer): void {
         // A reply older than the newest message does not answer it.
         const unanswered = lastReply !== undefined && all.slice(all.lastIndexOf(lastReply) + 1).some(m => m.role === 'user')
         const stale = source === 'db' && (await workedSinceReply(target.id, all as T3Message[]))
+        // An answer can be several messages of one turn.
+        const runId = source === 'db' ? (lastReply as T3Message | undefined)?.runId : undefined
+        const answer = runId === undefined ? (lastReply ? [lastReply] : []) : await readRunReplies(target.id, runId, lastReply as T3Message)
+        const answerRows = new Set(answer.map(m => (m as T3Message).rowId))
+        const whole = answer.map(m => (m.text ?? '').trim()).join('\n\n')
+        const opening = say(whole)
         const reply = stale
           ? status === 'done'
             ? 'It finished without a written reply.'
             : 'No reply to the latest message yet.'
+          : opening
+          ? `${unanswered ? 'No reply to the latest message yet. The one before was' : 'Last reply'}: ${opening}`
           : lastReply
-          ? `${unanswered ? 'No reply to the latest message yet. The one before was' : 'Last reply'}: ${say(lastReply.text ?? '')}`
+            ? unanswered ? 'No reply to the latest message yet.' : 'The reply has no text to read aloud.'
           : all.length >= 50
             ? 'No reply in its recent messages.'
             : 'No reply yet.'
@@ -1878,15 +1886,11 @@ function registerT3Tools(server: McpServer): void {
             `${name} failed${unanswered ? ' and did not deal with your latest message' : ''}. ` +
             (reason ? say(reason) : 'Send it again if you still want it done.')
         }
-        // An answer can be several messages of one turn.
-        const runId = (lastReply as T3Message | undefined)?.runId
-        const answer = runId === undefined ? (lastReply ? [lastReply] : []) : await readRunReplies(target.id, runId)
-        const whole = answer.map(m => (m.text ?? '').trim()).join('\n\n')
         const about = stale || unanswered ? ' It does not answer the newest message.' : ''
         const shown = all
           .slice(-(messages ?? 3))
           .map(m =>
-            (runId === undefined ? m === lastReply : isWrittenReply(m) && (m as T3Message).runId === runId)
+            (runId === undefined ? m === lastReply : answerRows.has((m as T3Message).rowId))
               ? `[${m.role}] (in the latest reply, whole above)`
               : `[${m.role ?? '?'}] ${(m.text ?? '').trim()}`,
           )
