@@ -7,6 +7,7 @@ function endpoint(value?: string): string | undefined {
   const host = match[1]!.toLowerCase()
   const labels = host.split('.')
   if (host.length > 253 || labels.length < 2 ||
+      /(?:^|[.-])(?:\d{1,3}[.-]){3}\d{1,3}(?:[.-]|$)/.test(host) ||
       labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ||
       !/^(com|net|org|au|io|dev|app|cloud|me|co|xyz|uk|nz|tech|ai)$/.test(labels.at(-1)!) ||
       /(^|\.)(ts\.net|nip\.io|sslip\.io|localtest\.me|localhost|internal|local)(\.|$)/.test(host)) return

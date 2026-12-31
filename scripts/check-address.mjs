@@ -12,6 +12,7 @@ assert.match(report(url), /voice\.example\.com\/mcp.*unknown\.$/)
 assert.match(report(url, 'https://VOICE.example.com:443/'), /: no\.$/)
 assert.match(report(url, 'https://voice.example.com:8443'), /: yes\.$/)
 for (const bad of [undefined, 'http://example.com', 'https://localhost', 'https://10.0.0.1',
+  'https://192.168.1.10.example.com', 'https://ip-10-0-0-1.example.com',
   'https://[::1]', 'https://box.ts.net', 'https://box.local', 'https://10-0-0-1.sslip.io',
   'https://secret@example.com', url + '/secret', url + '?secret', url + '#secret',
   url + '/secret/..', url + '\n']) {
