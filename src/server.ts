@@ -24,6 +24,7 @@ import {
   stopThread,
   checkId,
   isBusy,
+  listedThreadIds,
   listThreads,
   parseJson,
   resolveProject,
@@ -1577,16 +1578,25 @@ function registerT3Tools(server: McpServer): void {
         'left out. Give a project name for one project; leave it out for every project.',
       inputSchema: {
         project: z.string().optional().describe('Project name (or folder name). Omit for all projects.'),
+        managersOnly: z.boolean().optional().describe('List only Master and project managers. Uses configured thread IDs, or manager titles when no list is configured.'),
         detailed: z.boolean().optional().describe('Name every thread in the spoken line, not just the first few.'),
       },
     },
-    async ({ project, detailed }) => {
+    async ({ project, detailed, managersOnly }) => {
       describeClientOnce(server)
-      return loggedCall('t3_thread_list', { project, detailed }, async () => {
+      return loggedCall('t3_thread_list', { project, detailed, managersOnly }, async () => {
         // From the database, not the CLI: the CLI takes 2-30 s depending on
         // load, which a voice call cannot afford for a read.
         const target = project ? await resolveProject(project) : undefined
-        const rows = (await listThreads(target?.id)).map(t => ({
+        let threads = await listThreads(target?.id)
+        if (managersOnly) {
+          const file = process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE
+          const ids = file ? listedThreadIds(file) : undefined
+          threads = threads.filter(t => ids
+            ? ids.has(t.id)
+            : /^(?:master(?:[ -]+orchestrator)?|manager(?:\s*[-:–—]\s*.+)?|.+\s+manager)$/i.test(t.title.trim()))
+        }
+        const rows = threads.map(t => ({
           id: t.id,
           title: t.title,
           status: statusWord(t.status, t.pendingRequests),
@@ -1595,7 +1605,7 @@ function registerT3Tools(server: McpServer): void {
         const scope = target ? `in ${target.title}` : 'across your projects'
 
         if (rows.length === 0) {
-          return { text: `[t3 state=listed count=0]\nSPEAK: No open threads ${scope}.`, state: 'listed', extra: { count: 0 } }
+          return { text: `[t3 state=listed count=0]\nSPEAK: No open ${managersOnly ? 'manager threads' : 'threads'} ${scope}.`, state: 'listed', extra: { count: 0 } }
         }
         const cap = detailed ? rows.length : 6
         const spoken = rows
@@ -1607,7 +1617,7 @@ function registerT3Tools(server: McpServer): void {
         return {
           text:
             `[t3 state=listed count=${rows.length}]\n` +
-            `SPEAK: ${plural(rows.length, 'open thread')} ${scope}: ${spoken}${more}.\n\n` +
+            `SPEAK: ${plural(rows.length, managersOnly ? 'open manager thread' : 'open thread')} ${scope}: ${spoken}${more}.\n\n` +
             `${lines.join('\n')}\n\n` +
             '(For you, not to read aloud. Check on one with t3_thread_show; message one with t3_thread_send; ' +
               'steer one that is working with t3_thread_steer; ' +

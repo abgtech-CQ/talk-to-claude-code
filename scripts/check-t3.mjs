@@ -414,11 +414,27 @@ ${JSON.stringify(lastCli())}`)
   check(/SPEAK: Review: PR 4 failed[^\n]*No conversation to resume\. Send the message again\./.test(failedShow.text), 'a failed thread says why and to send again', failedShow.text)
   const byProject = await call('t3_thread_show', { thread: 'map my lot manager' })
   check(!byProject.isError && /SPEAK: Manager - MML/.test(byProject.text), "a manager is found by its project's name", byProject.text)
+  const rosterDb = new DatabaseSync(dbFile)
+  rosterDb.prepare('insert into orchestration_v2_projection_threads values (?, ?, ?, ?, null, null, ?)').run(
+    'thr-master', '11111111-1111-4111-8111-111111111111', 'Master Orchestrator', '2026-12-11T00:00:00Z',
+    JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: null }),
+  )
+  const managers = await call('t3_thread_list', { managersOnly: true })
+  check(/count=2/.test(managers.text) && /thread=thr-master[\s\S]*thread=thr-mgr/.test(managers.text), 'Master and managers only, newest first', managers.text)
   const listFile = path.join(dir, 'managers.txt')
   writeFileSync(listFile, 'thr-b1 # Beta Site manager\n')
   process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE = listFile
   const listed = await call('t3_thread_show', { thread: 'beta site manager' })
   check(!listed.isError && /SPEAK: Redesign homepage/.test(listed.text), 'a listed manager is found by its project whatever its title', listed.text)
+  writeFileSync(listFile, 'thr-master\nthr-b1 # Beta Site manager\nthr-child\nthr-stale\n')
+  const roster = await call('t3_thread_list', { managersOnly: true, detailed: true })
+  check(/count=2/.test(roster.text) && /thread=thr-master/.test(roster.text) && /thread=thr-b1/.test(roster.text), 'configured IDs restrict results to live top-level threads', roster.text)
+  const scoped = await call('t3_thread_list', { managersOnly: true, project: 'Beta Site' })
+  check(/count=1/.test(scoped.text) && /thread=thr-b1/.test(scoped.text), 'manager list respects project', scoped.text)
+  rosterDb.exec("DELETE FROM orchestration_v2_projection_threads WHERE thread_id = 'thr-master'")
+  rosterDb.close()
+  const empty = await call('t3_thread_list', { managersOnly: true, project: 'Alpha App' })
+  check(/count=0/.test(empty.text), 'manager list reflects removed threads', empty.text)
   delete process.env.CLAUDE_REMOTE_MCP_ALLOW_THREADS_FILE
 
   // Show, from the database: the last reply behind newer user messages, never its thinking.
