@@ -1,4 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { connectorAddress } from './address.js'
 import { z } from 'zod'
 import { ReceiptListener, renameSession, sendUserMessage } from './peer.js'
 import { assertWritable, isReadOnly } from './policy.js'
@@ -779,6 +780,17 @@ export function createServer(): McpServer {
         ROUTING_RULE +
         RELAY_DISCIPLINE,
     },
+  )
+
+  server.registerTool(
+    'connector_address',
+    {
+      title: 'Get connector address',
+      description: 'What is your configured public address, and has it changed since the previous configuration? Does not check reachability.',
+      inputSchema: {},
+      annotations: READ_ONLY,
+    },
+    async () => text(connectorAddress(process.env)),
   )
 
   server.registerTool(
