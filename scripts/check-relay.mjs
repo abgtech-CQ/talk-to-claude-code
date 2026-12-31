@@ -103,6 +103,15 @@ const cursorOf = text => /cursor="([^"]+)"/.exec(text)?.[1]
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 try {
+  writeFileSync(record, JSON.stringify({ pid: process.pid, sessionId, cwd: dir, name: 'fake', status: 'busy' }))
+  const summary = (await call('list_sessions', {})).text
+  check(summary.startsWith('1 Claude Code session is running.') && !summary.includes('fake') &&
+    summary.includes('direct messaging is unavailable') && summary.includes('t3_thread_send'),
+    'voice lists the running count and explains messaging limits', summary)
+  const named = (await call('list_sessions', { include_unreachable: true })).text
+  check(named.includes('fake') && named.includes('read_transcript'), 'name readable sessions on request', named)
+  setStatus('busy')
+
   // Nothing the client reads may tell it to chain calls or keep its turn open.
   const banned = [/refus/i, /\bchain/i, /YOUR TURN IS NOT OVER/i, /straight away/i, /unbroken/i, /in a loop/i, /call it repeatedly/i, /Repeat that call/i, /keep polling/i]
   const { tools } = await client.listTools()
