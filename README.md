@@ -671,3 +671,16 @@ node scripts/e2e-poll.mjs <session> [prompt]   # send_message, then get_reply ch
 Note when spawning a test session from inside another Claude Code session: unset
 `CLAUDE_CODE_CHILD_SESSION`, or the child is treated as nested, session persistence is disabled,
 and it never registers or binds a socket.
+
+### Asking the connector for its address
+
+The read-only `connector_address` tool compares two optional server environment settings.
+Set `CLAUDE_REMOTE_MCP_PUBLIC_URL` to a hostname you have verified is safe to show
+to every client, such as `https://voice.example.com/mcp`. When changing it, set
+`CLAUDE_REMOTE_MCP_PREVIOUS_PUBLIC_URL` to the former public address. Never put
+credentials, private names or secret links in either setting.
+
+The tool accepts HTTPS on 443 or 8443, with an optional `/mcp` path, for a
+conservative set of domain suffixes listed in `src/address.ts`. It reports unknown
+for missing or unsupported settings. It does not resolve DNS, verify reachability,
+save history or reveal the previous address.
