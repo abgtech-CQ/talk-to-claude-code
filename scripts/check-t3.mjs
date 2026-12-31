@@ -454,6 +454,19 @@ ${JSON.stringify(lastCli())}`)
     const id = shown.text.match(/thread=(\S+)\]/)[1]
     const insert = db.prepare("insert into orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json) values (?, ?, ?, ?, ?)")
     const add = (key, role, at, body) => insert.run(key, id, role, at, JSON.stringify({ id: key, text: body }))
+    add('code', 'assistant', '2027-01-03', '```js\nconst x = 1\n```')
+    const code = await call('t3_thread_show', { thread: 'release notes' })
+    check(/SPEAK:[^\n]*The reply has no text to read aloud\.$/m.test(code.text) && code.text.includes('const x = 1'), 'keep code without an empty spoken prefix', code.text)
+    for (const [index, text] of ['Two changes:', '- Fix login', '- Update notes', '.'].entries()) {
+      const key = 'list-' + index
+      insert.run(key, id, 'assistant', '2027-01-04T00:00:0' + index + 'Z', JSON.stringify({ id: key, runId: 'list', text }))
+    }
+    const list = await call('t3_thread_show', { thread: 'release notes' })
+    check(/SPEAK:[^\n]*Last reply: Two changes: Fix login\. Update notes\.$/m.test(list.text), 'speak the lead-in and both items from the same run', list.text)
+    add('steer', 'user', '2027-01-05', 'What is left?')
+    insert.run('after-steer', id, 'assistant', '2027-01-05', JSON.stringify({ runId: 'list', text: 'Nothing left.' }))
+    const steered = await call('t3_thread_show', { thread: 'release notes' })
+    check(/SPEAK:[^\n]*Last reply: Nothing left\.$/m.test(steered.text), 'a steer separates answers in the same run', steered.text)
     const sentence = n => `Point ${n} is that the relay hands over every word of this reply, e.g. number ${n}.`
     const long = Array.from({ length: 90 }, (_, n) => sentence(n)).join('\n')
     const older = `An older note. ${'o'.repeat(2000)} END-OF-OLDER`
