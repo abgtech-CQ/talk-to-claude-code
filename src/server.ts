@@ -821,9 +821,11 @@ export function createServer(): McpServer {
         }
 
         if (reachable.length === 0) {
+          const count = blocked.length === 1 ? '1 Claude Code session is' : `${blocked.length} Claude Code sessions are`
+          const names = include_unreachable ? `: ${blocked.map(s => s.label).join(', ')}` : ''
           return text(
-            `No session can be messaged. ${blocked.length} are running and can still be read with ` +
-              'read_transcript. A T3 Code thread can still be messaged with t3_thread_send.',
+            `${count} running${names}. You can read transcripts with read_transcript, but direct messaging is unavailable. ` +
+              `For T3 Code threads, use t3_thread_send.${mode}`,
           )
         }
 
