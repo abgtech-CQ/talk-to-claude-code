@@ -1,5 +1,6 @@
 import { sendUserMessage } from './peer.js'
 import { assertWritable } from './policy.js'
+import { assertOneManager } from './t3.js'
 import { resolveSession } from './registry.js'
 import { collectSince, speak } from './server.js'
 import { brief, logCall, size } from './log.js'
@@ -40,6 +41,7 @@ function answerFrom(turns: Awaited<ReturnType<typeof collectSince>>['turns']): s
 /** Deliver a prompt and answer immediately if the session is quick about it. */
 export async function voiceAsk(session: string, message: string, waitSeconds: number): Promise<string> {
   logCall('voice.ask', { session, messageChars: size(message) })
+  await assertOneManager(session)
   const target = await resolveSession(session)
   await assertWritable(target)
 

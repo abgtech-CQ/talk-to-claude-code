@@ -157,12 +157,35 @@ export const asSaid = (joined: string): string => joined.replace(/(?<=\p{L})2(?=
 export function managerKey(value: string): string | undefined {
   const words = (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => w !== 'the' && w !== 'thread')
   if (!words.includes('manager')) return undefined
-  return asSaid(words.filter(w => w !== 'manager').join('')) || undefined
+  return managerName(words.filter(w => w !== 'manager').join('')) || undefined
 }
 
-/** Levenshtein distance, capped — only used to forgive a few characters. */
+export function managerName(value: string): string {
+  const key = asSaid(value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ''))
+  return key === 'olly' ? 'ollie' : key
+}
+
+export function managerReference(ref: string): string | undefined {
+  return ref.replace(/^\s*the\s+|\s+thread\s*$/gi, '').trim().toLowerCase() === 'olly' ? 'ollie' : managerKey(ref)
+}
+
+export function managerMatches(key: string, name?: string): boolean {
+  return name === key || (key.length >= 3 && !!name?.startsWith(key))
+}
+
+export function managerHint(key: string, titles: string[]): string {
+  const nearest = [...new Set(titles)]
+    .flatMap(title => {
+      const name = managerKey(title)
+      return name ? [{ title, score: distance(key.slice(0, 80), name.slice(0, 80)) }] : []
+    })
+    .sort((a, b) => a.score - b.score)
+    .slice(0, 3)
+  return nearest.length ? ` Did you mean ${nearest.map(n => n.title).join(' or ')}?` : ''
+}
+
+/** Edit distance for suggestions and legacy session matching. */
 function distance(a: string, b: string): number {
-  if (Math.abs(a.length - b.length) > 3) return 99
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
   for (let i = 1; i <= a.length; i++) {
     const row = [i]
@@ -200,13 +223,18 @@ export async function resolveSession(ref: string): Promise<LiveSession> {
 
   if (matches.length === 1) return matches[0]!
   if (matches.length === 0) {
+    const key = managerReference(needle)
+    if (key) {
+      const managers = sessions.filter(s => [s.title, s.name].some(v => v && managerMatches(key, managerKey(v))))
+      if (managers.length === 1) return managers[0]!
+      if (managers.length) throw new Error(`Ambiguous manager: ${managers.map(s => s.label).join(', ')}. Use a session id.`)
+      const titles = sessions.flatMap(s => [s.title, s.name].filter((v): v is string => !!v))
+      throw new Error(`No live session matches '${ref}'.${managerHint(key, titles)}`)
+    }
     // The same words in any order: "MML manager" is "Manager - MML".
     const words = (value: string) => (value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).sort().join(' ')
     const reordered = sessions.filter(s => [s.title, s.name].some(v => v && words(v) === words(needle)))
     if (reordered.length === 1) return reordered[0]!
-    const key = managerKey(needle)
-    const managers = key ? sessions.filter(s => [s.title, s.name].some(v => v && managerKey(v) === key)) : []
-    if (managers.length === 1) return managers[0]!
     // Names arrive through speech recognition and come back misspelt —
     // "TachLyo" for "Tachyo". Ignore punctuation and case first, then forgive
     // up to two characters, but only when a single session is close enough to
@@ -215,7 +243,7 @@ export async function resolveSession(ref: string): Promise<LiveSession> {
     if (target.length >= 3) {
       const scored = sessions
         .flatMap(s => [s.title, s.name].filter((v): v is string => typeof v === 'string').map(v => ({ s, v: normalise(v) })))
-        .map(({ s, v }) => ({ s, d: v === target ? 0 : v.startsWith(target) || target.startsWith(v) ? 1 : distance(v, target) }))
+        .map(({ s, v }) => ({ s, d: v === target ? 0 : v.startsWith(target) || target.startsWith(v) ? 1 : Math.abs(v.length - target.length) > 3 ? 99 : distance(v, target) }))
         .filter(({ d }) => d <= 2)
         .sort((a, b) => a.d - b.d)
       const best = scored[0]

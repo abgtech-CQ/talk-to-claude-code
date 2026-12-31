@@ -57,6 +57,11 @@ try {
   const titles = ['Master-Orchestrator', 'Manager - Ollie', 'rememberwren manager', 'manager-rememberwren', 'Manager - Rarechange', 'where2hunt manager', 'Ollie V2 Review']
   for (const [said, want] of [
     ['the Ollie manager', 'Manager - Ollie'],
+    ['Olly manager', 'Manager - Ollie'],
+    ['Olly', 'Manager - Ollie'],
+    ['the Olly thread', 'Manager - Ollie'],
+    ['rare manager', 'Manager - Rarechange'],
+    ['rem manager', undefined],
     ['rare change manager', 'Manager - Rarechange'],
     ['master thread', 'Master-Orchestrator'],
     ['where to hunt manager', 'where2hunt manager'],
